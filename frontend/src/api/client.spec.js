@@ -321,6 +321,32 @@ describe('uploadViaPresign progress reporting', () => {
     expect(events.some((e) => e.phase === 'uploading')).toBe(false)
     expect(events).toContainEqual({ phase: 'processing', percent: 100, status: 'done' })
   })
+
+  it('poll: false returns the queued job once the file is in S3, without polling', async () => {
+    config.API_URL = CORE
+    const axios = (await import('axios')).default
+    const get = vi.fn()
+
+    axios.create.mockImplementationOnce((cfg) => {
+      const i = {
+        defaults: cfg,
+        post: vi.fn(() => Promise.resolve({ data: {
+          job_id: 'j-11', upload_url: 'https://s3.example/put', required_headers: {},
+        } })),
+        get,
+        interceptors: { request: { use: vi.fn() }, response: { use: vi.fn() } },
+      }
+      created.push(i)
+      return i
+    })
+    axios.put.mockImplementationOnce(() => Promise.resolve({}))
+
+    const { uploadViaPresign } = await import('./client.js')
+    const job = await uploadViaPresign(new Blob(['x']), { poll: false })
+
+    expect(job).toEqual({ job_id: 'j-11', status: 'queued' })
+    expect(get).not.toHaveBeenCalled()
+  })
 })
 
 describe('401 re-login circuit breaker', () => {

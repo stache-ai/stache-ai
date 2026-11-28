@@ -30,24 +30,41 @@
             ref="fileInput"
             type="file"
             multiple
-            accept=".txt,.md,.pdf,.epub,.docx,.pptx,.vtt,.srt"
+            :accept="ACCEPTED_EXTENSIONS.join(',')"
+            @change="handleFileSelect"
+            style="display: none"
+          />
+          <input
+            ref="folderInput"
+            type="file"
+            webkitdirectory
+            multiple
             @change="handleFileSelect"
             style="display: none"
           />
           <div v-if="files.length > 0" class="files-preview">
-            <div v-for="(file, index) in files" :key="index" class="file-preview">
+            <div v-for="(file, index) in visibleFiles" :key="index" class="file-preview">
               <span class="file-icon">📄</span>
-              <span class="file-name">{{ file.name }}</span>
+              <span class="file-name">{{ relativePath(file) }}</span>
               <button type="button" @click.stop="removeFile(index)" class="file-clear">×</button>
+            </div>
+            <div v-if="files.length > visibleFiles.length" class="files-summary">
+              …and {{ files.length - visibleFiles.length }} more
             </div>
             <div v-if="files.length > 1" class="files-summary">
               {{ files.length }} files selected
             </div>
           </div>
           <div v-else class="dropzone-content">
-            <p>Click or drag files here</p>
-            <p class="dropzone-hint">TXT, MD, PDF, EPUB, DOCX, PPTX, VTT, SRT (multiple files supported)</p>
+            <p>Click or drag files or folders here</p>
+            <p class="dropzone-hint">TXT, MD, PDF, EPUB, DOCX, PPTX, VTT, SRT (folders are searched recursively)</p>
           </div>
+        </div>
+        <div class="dropzone-actions">
+          <button type="button" class="link-button" :disabled="loading" @click="folderInput.click()">Choose a folder…</button>
+          <span v-if="skippedCount" class="dropzone-hint">
+            Skipped {{ skippedCount }} unsupported or hidden file{{ skippedCount === 1 ? '' : 's' }}
+          </span>
         </div>
       </div>
 
@@ -107,8 +124,10 @@
 
 <script setup>
 import { ref, computed } from 'vue'
+import { useRouter } from 'vue-router'
 import { captureThought, uploadViaPresign, uploadDocument } from '../api/client.js'
 import { fileFraction, overallPercent } from '../utils/progress.js'
+import { ACCEPTED_EXTENSIONS, filesFromDrop, partitionFiles, relativePath, runPool } from '../utils/folderFiles.js'
 import MetadataFields from '../components/MetadataFields.vue'
 import NamespaceSelector from '../components/NamespaceSelector.vue'
 
@@ -124,22 +143,47 @@ const progressLabel = ref('')
 const result = ref(null)
 const dragOver = ref(false)
 const fileInput = ref(null)
+const folderInput = ref(null)
+const skippedCount = ref(0)
+const router = useRouter()
+
+// Presigned uploads in flight at once. Each is a direct browser -> S3 PUT.
+const UPLOAD_CONCURRENCY = 3
+// Rendering thousands of rows makes the page crawl; the count says the rest.
+const PREVIEW_LIMIT = 50
+const visibleFiles = computed(() => files.value.slice(0, PREVIEW_LIMIT))
 
 const canSubmit = computed(() => text.value.trim() || files.value.length > 0)
 
+const addFiles = (incoming) => {
+  const { accepted, skipped } = partitionFiles(incoming)
+  skippedCount.value += skipped
+  const seen = new Set(files.value.map(relativePath))
+  const fresh = accepted.filter((f) => !seen.has(relativePath(f)))
+  if (fresh.length > 0) files.value = [...files.value, ...fresh]
+}
+
 const handleFileSelect = (event) => {
-  const selected = Array.from(event.target.files)
-  if (selected.length > 0) {
-    files.value = [...files.value, ...selected]
+  addFiles(Array.from(event.target.files))
+  // Let the same file/folder be picked again after removing it.
+  event.target.value = ''
+}
+
+const handleDrop = async (event) => {
+  dragOver.value = false
+  try {
+    addFiles(await filesFromDrop(event.dataTransfer))
+  } catch (err) {
+    result.value = { type: 'error', message: 'Could not read the dropped folder', details: err.message }
   }
 }
 
-const handleDrop = (event) => {
-  dragOver.value = false
-  const dropped = Array.from(event.dataTransfer.files)
-  if (dropped.length > 0) {
-    files.value = [...files.value, ...dropped]
-  }
+// Files from a folder remember where they came from, so same-named files in
+// different subfolders stay distinguishable in search results.
+const metadataFor = (file) => {
+  const path = relativePath(file)
+  if (!path.includes('/')) return metadata.value
+  return { ...(metadata.value || {}), source_path: path }
 }
 
 const removeFile = (index) => {
@@ -148,6 +192,7 @@ const removeFile = (index) => {
 
 const clearFiles = () => {
   files.value = []
+  skippedCount.value = 0
   if (fileInput.value) fileInput.value.value = ''
 }
 
@@ -169,50 +214,62 @@ const handleSubmit = async () => {
     const summaries = []
     let anyFailed = false
 
-    const totalFiles = files.value.length
+    const list = files.value
+    const totalFiles = list.length
+    const queued = []        // presigned uploads now processing server-side
+    const syncFiles = []     // sync tier: no presigned intake, ingest in-page
 
-    // Translate a single file's per-phase progress into the OVERALL bar plus a
-    // concise per-file status line. uploading fills the file's first half,
-    // processing the second half; the bar is the running total across all files.
-    const reportProgress = (index, name, phase, percent) => {
-      const fraction = fileFraction(phase, percent)
-      uploadProgress.value = overallPercent(index, fraction, totalFiles)
-      const verb = phase === 'uploading' ? 'Uploading' : 'Processing'
-      progressLabel.value = `${verb} file ${index + 1} of ${totalFiles}: ${name} — ${percent}%`
+    // 1. Presigned uploads, a few at a time. Each returns as soon as its bytes
+    //    are in S3; processing is followed on the Uploads page, not here.
+    const sent = new Array(totalFiles).fill(0)
+    const showSendProgress = () => {
+      const done = sent.reduce((a, b) => a + b, 0)
+      uploadProgress.value = Math.round((done * 100) / totalFiles)
+      progressLabel.value = `Uploading ${totalFiles === 1 ? relativePath(list[0]) : `${totalFiles} files`} — ${uploadProgress.value}%`
     }
-
-    // Upload each file via a presigned URL, then smart-poll its job to terminal.
-    for (let index = 0; index < files.value.length; index++) {
-      const file = files.value[index]
-      let job
+    await runPool(list, UPLOAD_CONCURRENCY, async (file, index) => {
       try {
-        job = await uploadViaPresign(file, {
+        const job = await uploadViaPresign(file, {
           namespace: ns,
-          metadata: metadata.value,
-          onProgress: ({ phase, percent }) => reportProgress(index, file.name, phase, percent),
+          metadata: metadataFor(file),
+          poll: false,
+          onProgress: ({ phase, percent }) => {
+            if (phase === 'uploading') { sent[index] = percent / 100; showSendProgress() }
+          },
         })
+        sent[index] = 1
+        queued.push(job)
       } catch (err) {
-        // Sync tier has no presigned-upload intake: the presign REQUEST fails
-        // with 400 and uploadViaPresign tags it (no job was created). Fall back
-        // to the legacy multipart upload, which ingests in-process and returns
-        // a terminal result. Any other error — including failures during the
-        // S3 PUT or polling, when a job already exists — propagates.
-        if (!err.presignUnsupported) throw err
-        progressLabel.value = `Uploading file ${index + 1} of ${totalFiles}: ${file.name}…`
-        const uploaded = await uploadDocument(
-          file, chunkingStrategy.value, metadata.value, ns,
-          ({ phase, percent }) => reportProgress(index, file.name, phase, percent),
-        )
-        job = { status: 'done', chunks_created: uploaded.chunks_created }
+        // A 400 on the presign REQUEST means the sync tier (no job was
+        // created): fall back to the legacy upload below. Anything else failed
+        // this file only; keep going with the rest.
+        if (err.presignUnsupported) {
+          syncFiles.push(file)
+        } else {
+          anyFailed = true
+          summaries.push(`${relativePath(file)}: failed (${err.response?.data?.detail || err.message})`)
+        }
+        sent[index] = 1
       }
-      if (job.status === 'done' || job.status === 'skipped') {
-        const detail = job.status === 'skipped'
-          ? 'skipped (already ingested)'
-          : `${job.chunks_created ?? 0} chunk(s)`
-        summaries.push(`${file.name}: ${detail}`)
-      } else {
+      showSendProgress()
+    })
+
+    // 2. Sync tier: the legacy multipart upload ingests in-process, so it is
+    //    sequential and reports its own two-phase progress.
+    for (let index = 0; index < syncFiles.length; index++) {
+      const file = syncFiles[index]
+      const name = relativePath(file)
+      const reportProgress = ({ phase, percent }) => {
+        uploadProgress.value = overallPercent(index, fileFraction(phase, percent), syncFiles.length)
+        const verb = phase === 'uploading' ? 'Uploading' : 'Processing'
+        progressLabel.value = `${verb} file ${index + 1} of ${syncFiles.length}: ${name} — ${percent}%`
+      }
+      try {
+        const uploaded = await uploadDocument(file, chunkingStrategy.value, metadataFor(file), ns, reportProgress)
+        summaries.push(`${name}: ${uploaded.chunks_created ?? 0} chunk(s)`)
+      } catch (err) {
         anyFailed = true
-        summaries.push(`${file.name}: failed (${job.error_detail || job.status})`)
+        summaries.push(`${name}: failed (${err.response?.data?.detail || err.message})`)
       }
     }
 
@@ -224,14 +281,25 @@ const handleSubmit = async () => {
       summaries.push(`Text note: ${response.chunks_created} chunk(s)`)
     }
 
+    // Everything handed off cleanly: go watch it process.
+    if (queued.length > 0 && !anyFailed && syncFiles.length === 0) {
+      clearForm()
+      router.push({ path: '/jobs', query: { uploaded: String(queued.length) } })
+      return
+    }
+
+    if (queued.length > 0) {
+      summaries.unshift(`${queued.length} file(s) uploaded and processing — see Uploads`)
+    }
     result.value = {
       type: anyFailed ? 'warning' : 'success',
-      message: hasFiles && hasText ? 'Saved files and text note' : 'Saved successfully!',
+      message: anyFailed ? 'Some files could not be uploaded' : (hasFiles && hasText ? 'Saved files and text note' : 'Saved successfully!'),
       details: summaries.join(' · ')
     }
 
-    // Clear form after success
-    setTimeout(clearForm, 3000)
+    // Clear form after success; keep it after a partial failure so the
+    // message stays readable.
+    if (!anyFailed) setTimeout(clearForm, 3000)
   } catch (error) {
     result.value = {
       type: 'error',
@@ -248,6 +316,7 @@ const handleSubmit = async () => {
 const clearForm = () => {
   text.value = ''
   files.value = []
+  skippedCount.value = 0
   namespace.value = ''
   chunkingStrategy.value = 'recursive'
   metadata.value = null
@@ -405,6 +474,31 @@ select {
   flex-direction: column;
   gap: 0.5rem;
   width: 100%;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.dropzone-actions {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-top: 0.5rem;
+}
+
+.link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #4f46e5;
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.link-button:disabled {
+  color: #9ca3af;
+  cursor: default;
 }
 
 .files-summary {

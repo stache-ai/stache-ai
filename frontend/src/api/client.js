@@ -230,7 +230,9 @@ export async function pollJob(jobId, { interval = 1000, maxInterval = 5000, time
 // so a caller can drive one bar through the whole upload → process lifecycle.
 // `onUpdate` still fires with the raw job each poll (unchanged for callers that
 // only want terminal/status info).
-export const uploadViaPresign = async (file, { namespace = null, metadata = null, onUpdate, onProgress } = {}) => {
+// `poll: false` returns `{ job_id, status: 'queued' }` as soon as the file is in
+// S3, for callers that hand processing off to the Jobs page.
+export const uploadViaPresign = async (file, { namespace = null, metadata = null, onUpdate, onProgress, poll = true } = {}) => {
   let ticket
   try {
     ticket = await submitIngest({
@@ -261,6 +263,7 @@ export const uploadViaPresign = async (file, { namespace = null, metadata = null
       if (e.total) onProgress({ phase: 'uploading', percent: Math.round((e.loaded * 100) / e.total) })
     } : undefined,
   })
+  if (!poll) return { job_id, status: 'queued' }
   return pollJob(job_id, {
     onUpdate: (job) => {
       // Server `progress` is coarse for small docs (it steps) — that's fine; the
