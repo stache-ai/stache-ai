@@ -294,6 +294,47 @@ class Settings(BaseSettings):
         description="Enable scheduled trash purge job"
     )
 
+    # ===== Client discovery (GET /api/client-config) =====
+    # Public, non-secret settings that native clients (the Android app) read so a
+    # user only has to enter the server URL. Nothing here may be a secret: the
+    # route is unauthenticated by design.
+    client_auth_provider: Literal["none", "apikey", "cognito"] | None = Field(
+        default=None,
+        description="Auth a client must use: none | apikey | cognito. Unset = "
+                    "cognito when CLIENT_COGNITO_DOMAIN and CLIENT_COGNITO_CLIENT_ID "
+                    "are set, otherwise none."
+    )
+    client_cognito_domain: str | None = Field(
+        default=None,
+        description="Cognito Hosted UI domain for native clients, e.g. "
+                    "myapp.auth.us-east-1.amazoncognito.com (no scheme)"
+    )
+    client_cognito_client_id: str | None = Field(
+        default=None,
+        description="Cognito app client for native clients: a public, code-flow-only "
+                    "client with stache://auth as its callback (not the web client)"
+    )
+    client_cognito_scopes: str = Field(
+        default="openid email profile",
+        description="Space-separated OAuth scopes; must include openid (the API "
+                    "authorizer validates the id token)"
+    )
+    client_api_url: str | None = Field(
+        default=None,
+        description="Canonical API base URL to advertise; unset = clients keep the "
+                    "URL they fetched this config from"
+    )
+    client_display_name: str | None = Field(
+        default=None,
+        description="Friendly server name shown in clients"
+    )
+    client_account_url: str | None = Field(
+        default=None,
+        description="Optional https page where a user creates or manages their "
+                    "account/workspace (e.g. a hosted signup portal). Clients "
+                    "send a signed-in user with no workspace (403) there"
+    )
+
     # ===== Identity =====
     principal_extractor: str = Field(
         default="apigateway",
