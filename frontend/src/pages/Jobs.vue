@@ -8,6 +8,10 @@
         </button>
       </div>
 
+      <div v-if="justUploaded" class="handoff">
+        ⏳ {{ justUploaded }} file{{ justUploaded === 1 ? '' : 's' }} uploaded. They're processing now; this list updates as each one finishes.
+      </div>
+
       <div v-if="loading" class="loading">Loading jobs...</div>
       <div v-else-if="jobs.length === 0" class="empty">
         <div class="empty-icon">📭</div>
@@ -28,7 +32,7 @@
             <tr v-for="job in jobs" :key="job.job_id">
               <td class="job-id" :title="job.job_id">{{ shortId(job.job_id) }}</td>
               <td>
-                <span class="status-badge" :class="statusClass(job.status)">{{ job.status }}</span>
+                <span class="status-badge" :class="statusClass(job.status)" :title="job.error_detail || ''">{{ job.status }}</span>
               </td>
               <td class="job-file">{{ job.filename || '—' }}</td>
               <td>{{ job.namespace || '—' }}</td>
@@ -43,16 +47,21 @@
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
-import { listJobs, pollJob } from '../api/client.js'
+import { useRoute } from 'vue-router'
+import { listJobs } from '../api/client.js'
 
 const TERMINAL = ['done', 'skipped', 'failed', 'cancelled']
 
 const loading = ref(true)
 const jobs = ref([])
+// Set by the upload page when it hands a batch off here.
+const justUploaded = Number(useRoute().query.uploaded) || 0
 
-// Track active polls so we can stop updating after the component unmounts.
+// One list refresh every few seconds while anything is still processing, not
+// a poller per job: a folder upload can queue hundreds of jobs at once.
+const REFRESH_MS = 3000
 let unmounted = false
-const activePolls = new Set()
+let refreshTimer = null
 
 const shortId = (id) => (id ? String(id).slice(0, 8) : '—')
 
@@ -68,21 +77,22 @@ const formatDate = (dateStr) => {
   return Number.isNaN(date.getTime()) ? dateStr : date.toLocaleString()
 }
 
-// Live-update a single in-flight job's row via smart-poll.
-const watchJob = (job) => {
-  if (activePolls.has(job.job_id)) return
-  activePolls.add(job.job_id)
-  pollJob(job.job_id, {
-    onUpdate: (updated) => {
-      if (unmounted) return
-      const idx = jobs.value.findIndex(j => j.job_id === updated.job_id)
-      if (idx !== -1) {
-        jobs.value[idx] = { ...jobs.value[idx], ...updated }
-      }
-    }
-  })
-    .catch(() => { /* timeout or network error: leave last known state */ })
-    .finally(() => { activePolls.delete(job.job_id) })
+const scheduleRefresh = () => {
+  clearTimeout(refreshTimer)
+  if (unmounted) return
+  if (jobs.value.some((job) => !TERMINAL.includes(job.status))) {
+    refreshTimer = setTimeout(backgroundRefresh, REFRESH_MS)
+  }
+}
+
+const backgroundRefresh = async () => {
+  try {
+    const response = await listJobs()
+    if (!unmounted) jobs.value = response.jobs || []
+  } catch {
+    // Transient failure: keep the last known list and try again.
+  }
+  scheduleRefresh()
 }
 
 const load = async () => {
@@ -90,16 +100,13 @@ const load = async () => {
   try {
     const response = await listJobs()
     jobs.value = response.jobs || []
-    // Start live polling for any non-terminal jobs.
-    for (const job of jobs.value) {
-      if (!TERMINAL.includes(job.status)) watchJob(job)
-    }
   } catch (error) {
     console.error('Failed to load jobs:', error)
     jobs.value = []
   } finally {
     loading.value = false
   }
+  scheduleRefresh()
 }
 
 const refresh = () => load()
@@ -109,13 +116,20 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  // Mirror App.vue's cleanup pattern: stop applying poll updates after unmount.
   unmounted = true
-  activePolls.clear()
+  clearTimeout(refreshTimer)
 })
 </script>
 
 <style scoped>
+.handoff {
+  background: #eef2ff;
+  color: #3730a3;
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+}
+
 .container {
   max-width: 1200px;
   margin: 0 auto;
