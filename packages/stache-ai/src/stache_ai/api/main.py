@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from stache_ai.api.routes import (
     capture,
+    client_config,
     documents,
     health,
     ingest,
@@ -103,6 +104,7 @@ app.add_middleware(
 # Include routers
 app.include_router(health.router, tags=["health"])  # /health for local dev
 app.include_router(health.router, prefix="/api", tags=["health"])  # /api/health for Lambda
+app.include_router(client_config.router, prefix="/api", tags=["client-config"])
 app.include_router(capture.router, prefix="/api", tags=["capture"])
 app.include_router(ingest.router, prefix="/api", tags=["ingest"])
 app.include_router(query.router, prefix="/api", tags=["query"])
