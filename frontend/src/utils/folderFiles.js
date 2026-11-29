@@ -33,31 +33,48 @@ const readAllEntries = (reader) => new Promise((resolve, reject) => {
   next()
 })
 
+// One unreadable entry (permission denied, a file removed mid-walk) is counted
+// and skipped; it must not abort the rest of the folder.
 async function walkEntry(entry, out) {
   if (entry.isFile) {
-    const file = await new Promise((resolve, reject) => entry.file(resolve, reject))
-    relativePaths.set(file, entry.fullPath.replace(/^\//, ''))
-    out.push(file)
-  } else if (entry.isDirectory && !entry.name.startsWith('.')) {
-    for (const child of await readAllEntries(entry.createReader())) {
-      await walkEntry(child, out)
+    try {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject))
+      relativePaths.set(file, entry.fullPath.replace(/^\//, ''))
+      out.files.push(file)
+    } catch {
+      out.unreadable++
     }
+  } else if (entry.isDirectory && !entry.name.startsWith('.')) {
+    let children
+    try {
+      children = await readAllEntries(entry.createReader())
+    } catch {
+      out.unreadable++
+      return
+    }
+    for (const child of children) await walkEntry(child, out)
   }
 }
 
-// All files in a drop, recursing into folders. Falls back to the flat file
-// list when the browser has no entry API.
+// All files in a drop, recursing into folders, plus a count of entries that
+// could not be read. Falls back to the flat file list when the browser has no
+// entry API.
 export async function filesFromDrop(dataTransfer) {
   // webkitGetAsEntry must be called synchronously, before any await: the
   // DataTransfer is emptied once the drop handler yields.
   const entries = Array.from(dataTransfer.items || [])
     .map((item) => item.webkitGetAsEntry?.())
     .filter(Boolean)
-  if (!entries.length) return Array.from(dataTransfer.files || [])
-  const out = []
+  if (!entries.length) return { files: Array.from(dataTransfer.files || []), unreadable: 0 }
+  const out = { files: [], unreadable: 0 }
   for (const entry of entries) await walkEntry(entry, out)
   return out
 }
+
+// Identity for "already in the list": folder files differ by path, loose files
+// by name plus size and modified time, so two different "notes.md" files picked
+// from different places are both kept while re-picking the same file is not.
+export const fileKey = (file) => `${relativePath(file)}|${file.size}|${file.lastModified}`
 
 // Split into supported files and a count of skipped ones.
 export function partitionFiles(files) {

@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -334,6 +334,25 @@ class Settings(BaseSettings):
                     "account/workspace (e.g. a hosted signup portal). Clients "
                     "send a signed-in user with no workspace (403) there"
     )
+
+    @field_validator("client_auth_provider", mode="before")
+    @classmethod
+    def _normalize_client_auth_provider(cls, v):
+        # An empty or mis-cased env value (CLIENT_AUTH_PROVIDER= or "Cognito")
+        # must not stop the API from starting: blank means unset.
+        if isinstance(v, str):
+            v = v.strip().lower()
+            return v or None
+        return v
+
+    @field_validator("client_cognito_domain", "client_cognito_client_id", "client_api_url",
+                     "client_display_name", "client_account_url", mode="before")
+    @classmethod
+    def _blank_client_value_is_unset(cls, v):
+        if isinstance(v, str):
+            v = v.strip()
+            return v or None
+        return v
 
     # ===== Identity =====
     principal_extractor: str = Field(

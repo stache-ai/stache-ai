@@ -70,3 +70,32 @@ def test_account_url_advertised_when_set(client, monkeypatch):
     _set(monkeypatch, client_account_url="https://account.example.com")
     body = client.get("/api/client-config").json()
     assert body["account_url"] == "https://account.example.com"
+
+
+def test_misconfigured_cognito_is_not_advertised(client, monkeypatch):
+    _set(monkeypatch, client_auth_provider="cognito", client_cognito_domain="  ",
+         client_cognito_client_id="abc")
+    r = client.get("/api/client-config")
+    assert r.status_code == 503
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_blank_values_are_null_not_empty(client, monkeypatch):
+    _set(monkeypatch, client_auth_provider="", client_cognito_domain="",
+         client_cognito_client_id="", client_api_url="", client_account_url=" ",
+         client_display_name="")
+    body = client.get("/api/client-config").json()
+    assert body["auth"] == {"provider": "none"}
+    assert body["api_url"] is None and body["account_url"] is None and body["name"] is None
+
+
+@pytest.mark.parametrize("raw,expected", [("", None), ("  ", None), ("Cognito", "cognito"),
+                                          (" APIKEY ", "apikey"), ("none", "none")])
+def test_auth_provider_env_is_normalized(monkeypatch, raw, expected):
+    """A blank or mis-cased CLIENT_AUTH_PROVIDER must not stop the API from starting."""
+    from stache_ai.config import Settings
+    monkeypatch.setenv("CLIENT_AUTH_PROVIDER", raw)
+    monkeypatch.setenv("CLIENT_API_URL", "")
+    s = Settings()
+    assert s.client_auth_provider == expected
+    assert s.client_api_url is None
