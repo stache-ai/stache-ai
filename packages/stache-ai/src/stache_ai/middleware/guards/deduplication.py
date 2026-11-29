@@ -76,7 +76,7 @@ class DeduplicationGuard(IngestGuard):
 
         if existing:
             # Hash match at same identifier → SKIP
-            if existing["content_hash"] == content_hash:
+            if existing.get("content_hash") == content_hash:
                 logger.info(
                     "Duplicate content detected - blocking ingestion",
                     extra={
@@ -99,14 +99,21 @@ class DeduplicationGuard(IngestGuard):
                     }
                 )
 
-            # Different hash at same identifier → REINGEST_VERSION
-            # (Only happens for SOURCE-based identifiers with source_path)
+            # Different hash at the same identifier → REINGEST_VERSION, but only
+            # when the caller named a source_path (the CLI's stable identity).
+            # A filename alone is not an identity: the web app and Android send
+            # just the base name, so "a/README.md" and "b/README.md" in one
+            # namespace are different documents and the second must not move
+            # the first to trash. Ingest it as a new document.
+            if not source_path:
+                return GuardResult(action="allow", metadata={"content_hash": content_hash})
+
             logger.info(
                 "Content updated at same path - triggering REINGEST_VERSION",
                 extra={
                     "guard": "DeduplicationGuard",
                     "action": "allow_reingest",
-                    "old_hash": existing["content_hash"][:16],
+                    "old_hash": (existing.get("content_hash") or "")[:16],
                     "new_hash": content_hash[:16],
                     "namespace": context.namespace,
                     "previous_doc_id": existing["doc_id"],
