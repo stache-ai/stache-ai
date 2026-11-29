@@ -11,6 +11,7 @@ import time
 from typing import List, Dict, Any
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from stache_ai.providers.base import LLMProvider, ModelInfo
@@ -19,7 +20,7 @@ from stache_ai.providers.tool_types import (
 )
 from stache_ai.config import Settings
 
-from .discovery import discover_models, parse_providers, sort_models
+from .discovery import base_model_id, discover, geo_prefix, parse_providers, sort_models
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +46,22 @@ BEDROCK_ALL_MODELS = BEDROCK_CLAUDE_MODELS + BEDROCK_OTHER_MODELS
 
 #: How long a discovered model list is reused before asking the account again.
 MODEL_DISCOVERY_TTL_SECONDS = 3600
-#: After a failed discovery, wait this long before trying again.
+#: After a failed or incomplete discovery, wait this long before trying again.
 MODEL_DISCOVERY_RETRY_SECONDS = 300
+#: The picker must answer fast even when the control plane is unreachable
+#: (e.g. a private subnet with only a bedrock-runtime endpoint): fail over to
+#: the fallback list in seconds, not minutes.
+_CONTROL_PLANE_CONFIG = Config(connect_timeout=3, read_timeout=5,
+                               retries={"max_attempts": 2, "mode": "standard"})
+
+
+def fallback_models(region: str) -> List[ModelInfo]:
+    """The fallback list with profile ids for this region's geography."""
+    geo = geo_prefix(region)
+    if geo not in ("eu", "apac"):
+        return list(BEDROCK_ALL_MODELS)
+    return [ModelInfo(f"{geo}.{m.id[3:]}" if m.id.startswith("us.") else m.id, m.name, m.provider, m.tier)
+            for m in BEDROCK_ALL_MODELS]
 
 
 class BedrockLLMProvider(LLMProvider):
@@ -79,8 +94,9 @@ class BedrockLLMProvider(LLMProvider):
         self._models_cached_at = 0.0
         self._models_ttl = 0.0
         self._models_lock = threading.Lock()
-        # Models that passed discovery but were refused when called (AWS's
-        # availability check is not complete): hidden until the next refresh.
+        self._models_refreshing = False
+        # Listed models that were refused when called (AWS's availability
+        # check is not complete): hidden until the next refresh.
         self._refused_models: set[str] = set()
         logger.info(f"Bedrock LLM provider initialized: {self.model_id}")
 
@@ -197,26 +213,49 @@ Answer:"""
         The configured default model is always included so the picker can
         show the current selection.
         """
+        # Discovery runs outside the lock: one caller refreshes while the others
+        # get the previous list (or the fallback on a cold start) immediately.
         with self._models_lock:
-            now = time.monotonic()
-            if self._models_cache is None or now - self._models_cached_at >= self._models_ttl:
-                try:
-                    control = boto3.client('bedrock', region_name=self.settings.aws_region)
-                    discovered = discover_models(
-                        control, self.settings.aws_region,
-                        providers=parse_providers(getattr(self.settings, "bedrock_model_providers", None)))
-                    if not discovered:
-                        raise RuntimeError("no callable chat models found")
-                    self._models_cache, self._models_ttl = discovered, MODEL_DISCOVERY_TTL_SECONDS
-                    self._refused_models.clear()
-                except Exception as e:
-                    logger.warning(f"Bedrock model discovery failed, using fallback list: {e}")
-                    self._models_cache, self._models_ttl = list(BEDROCK_ALL_MODELS), MODEL_DISCOVERY_RETRY_SECONDS
-                self._models_cached_at = now
-            models = [m for m in self._models_cache if m.id not in self._refused_models]
-        if self.model_id and not any(m.id == self.model_id for m in models):
+            stale = (self._models_cache is None
+                     or time.monotonic() - self._models_cached_at >= self._models_ttl)
+            refresh = stale and not self._models_refreshing
+            if refresh:
+                self._models_refreshing = True
+        if refresh:
+            try:
+                models, ttl = self._discover()
+            finally:
+                with self._models_lock:
+                    self._models_refreshing = False
+            with self._models_lock:
+                self._models_cache, self._models_ttl = models, ttl
+                self._models_cached_at = time.monotonic()
+                self._refused_models.clear()
+        with self._models_lock:
+            cache = self._models_cache if self._models_cache is not None else fallback_models(self.settings.aws_region)
+            models = [m for m in cache if m.id not in self._refused_models]
+        default = base_model_id(self.model_id or "")
+        if self.model_id and not any(base_model_id(m.id) == default for m in models):
             models = sort_models(models + [ModelInfo(self.model_id, self.model_id, "configured", "balanced")])
         return models
+
+    def _discover(self) -> tuple[List[ModelInfo], float]:
+        """(models, ttl): the account's models, or the fallback list on failure."""
+        region = self.settings.aws_region
+        try:
+            control = boto3.client('bedrock', region_name=region, config=_CONTROL_PLANE_CONFIG)
+            found = discover(control, region,
+                             providers=parse_providers(getattr(self.settings, "bedrock_model_providers", None)))
+            if not found.models:
+                raise RuntimeError("no callable chat models found (check the bedrock:List*/"
+                                   "GetFoundationModelAvailability permissions and the provider list)")
+            if not found.complete:
+                logger.warning("Bedrock model discovery incomplete; retrying in %ss", MODEL_DISCOVERY_RETRY_SECONDS)
+                return found.models, MODEL_DISCOVERY_RETRY_SECONDS
+            return found.models, MODEL_DISCOVERY_TTL_SECONDS
+        except Exception as e:
+            logger.warning(f"Bedrock model discovery failed, using fallback list: {e}")
+            return fallback_models(region), MODEL_DISCOVERY_RETRY_SECONDS
 
     def get_default_model(self) -> str:
         """Get the configured default model"""
@@ -299,7 +338,9 @@ Answer:"""
                 # from the picker; AWS's message says which.
                 if model_id != self.model_id:
                     with self._models_lock:
-                        self._refused_models.add(model_id)
+                        # Only ids the picker offers, so the set stays bounded.
+                        if self._models_cache and any(m.id == model_id for m in self._models_cache):
+                            self._refused_models.add(model_id)
                 raise RuntimeError(
                     f"Bedrock model '{model_id}' is not available: {error_msg}"
                 ) from e

@@ -156,3 +156,160 @@ def test_refused_model_is_hidden_until_refresh():
     with pytest.raises(RuntimeError, match="not available for this account"):
         provider.generate_with_model("hi", "xai.grok-4.7")
     assert "xai.grok-4.7" not in {m.id for m in provider.get_available_models()}
+
+
+# --- review fixes for 0.3.6 ---------------------------------------------------
+
+from botocore.exceptions import ClientError
+
+from stache_ai_bedrock.discovery import base_model_id, discover
+
+
+def _client_error(code):
+    return ClientError({"Error": {"Code": code, "Message": code}}, "GetFoundationModelAvailability")
+
+
+@pytest.mark.parametrize("region,profiles,expected", [
+    ("us-east-1", ["global.anthropic.claude-sonnet-4-6", "us.anthropic.claude-sonnet-4-6"], "us.anthropic.claude-sonnet-4-6"),
+    ("ca-central-1", ["us.anthropic.claude-sonnet-4-6", "global.anthropic.claude-sonnet-4-6"], "us.anthropic.claude-sonnet-4-6"),
+    ("us-gov-west-1", ["us-gov.anthropic.claude-sonnet-4-6"], "us-gov.anthropic.claude-sonnet-4-6"),
+    ("ap-northeast-1", ["global.anthropic.claude-sonnet-4-6", "jp.anthropic.claude-sonnet-4-6"], "jp.anthropic.claude-sonnet-4-6"),
+    ("ap-southeast-2", ["apac.anthropic.claude-sonnet-4-6", "au.anthropic.claude-sonnet-4-6"], "apac.anthropic.claude-sonnet-4-6"),
+    ("sa-east-1", ["global.anthropic.claude-sonnet-4-6"], "global.anthropic.claude-sonnet-4-6"),
+])
+def test_profile_choice_outside_us_eu_apac(region, profiles, expected):
+    client = FakeBedrock(models=[fm("anthropic.claude-sonnet-4-6", "Claude Sonnet 4.6")],
+                         profiles=[profile(p, "anthropic.claude-sonnet-4-6") for p in profiles],
+                         availability={"anthropic.claude-sonnet-4-6": AVAILABLE})
+    assert [m.id for m in discover_models(client, region)] == [expected]
+
+
+def test_transient_availability_error_marks_result_incomplete():
+    class Throttled(FakeBedrock):
+        def get_foundation_model_availability(self, modelId):
+            if modelId == "anthropic.claude-haiku-4-5":
+                raise _client_error("ThrottlingException")
+            if modelId == "anthropic.claude-sonnet-5-5":
+                raise _client_error("AccessDeniedException")
+            return AVAILABLE
+
+    models = [fm("anthropic.claude-sonnet-4-6", "Sonnet 4.6", inference=("ON_DEMAND",)),
+              fm("anthropic.claude-haiku-4-5", "Haiku 4.5", inference=("ON_DEMAND",))]
+    found = discover(Throttled(models, [], {}), "us-east-1")
+    assert [m.id for m in found.models] == ["anthropic.claude-sonnet-4-6"] and not found.complete
+
+    denied = [fm("anthropic.claude-sonnet-4-6", "Sonnet 4.6", inference=("ON_DEMAND",)),
+              fm("anthropic.claude-sonnet-5-5", "Sonnet 5.5", inference=("ON_DEMAND",))]
+    assert discover(Throttled(denied, [], {}), "us-east-1").complete
+
+
+def test_incomplete_discovery_is_cached_briefly():
+    from stache_ai_bedrock.llm import MODEL_DISCOVERY_RETRY_SECONDS
+
+    class Flaky(FakeBedrock):
+        def get_foundation_model_availability(self, modelId):
+            if modelId.endswith("haiku-4-5"):
+                raise _client_error("ThrottlingException")
+            return AVAILABLE
+
+    client = Flaky([fm("anthropic.claude-sonnet-4-6", "Sonnet 4.6", inference=("ON_DEMAND",)),
+                    fm("anthropic.claude-haiku-4-5", "Haiku 4.5", inference=("ON_DEMAND",))], [], {})
+    provider, _ = _provider(client)
+    assert provider._models_ttl == MODEL_DISCOVERY_RETRY_SECONDS
+
+
+def test_parse_providers_accepts_bedrock_names():
+    assert parse_providers("Mistral AI, AI21 Labs") == {"mistral", "ai21"}
+
+
+def test_base_model_id():
+    assert base_model_id("us.anthropic.claude-sonnet-4-6") == "anthropic.claude-sonnet-4-6"
+    assert base_model_id("us-gov.anthropic.claude-sonnet-4-6") == "anthropic.claude-sonnet-4-6"
+    assert base_model_id("global.anthropic.claude-sonnet-4-6") == "anthropic.claude-sonnet-4-6"
+    assert base_model_id("anthropic.claude-sonnet-4-6") == "anthropic.claude-sonnet-4-6"
+    assert base_model_id("xai.grok-4.7") == "xai.grok-4.7"
+    assert base_model_id("meta.llama3-3-70b-instruct-v1:0") == "meta.llama3-3-70b-instruct-v1:0"
+
+
+def test_default_given_as_base_id_is_not_listed_twice():
+    client = FakeBedrock(models=[fm("anthropic.claude-sonnet-4-6", "Claude Sonnet 4.6")],
+                         profiles=[profile("us.anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-6")],
+                         availability={"anthropic.claude-sonnet-4-6": AVAILABLE})
+    with patch.object(_Settings, "bedrock_llm_model", "anthropic.claude-sonnet-4-6"):
+        _, models = _provider(client)
+    assert [m.id for m in models] == ["us.anthropic.claude-sonnet-4-6"]
+
+
+def test_control_plane_client_has_short_timeouts():
+    seen = {}
+
+    def make(svc, **kw):
+        if svc == "bedrock":
+            seen.update(kw)
+            raise RuntimeError("no network")
+        return object()
+
+    from stache_ai_bedrock.llm import BedrockLLMProvider
+    with patch("stache_ai_bedrock.llm.boto3.client", side_effect=make):
+        BedrockLLMProvider(_Settings()).get_available_models()
+    cfg = seen["config"]
+    assert cfg.connect_timeout <= 5 and cfg.read_timeout <= 10
+
+
+def test_fallback_uses_region_geography():
+    from stache_ai_bedrock.llm import fallback_models
+    eu = {m.id for m in fallback_models("eu-west-1")}
+    assert "eu.anthropic.claude-sonnet-4-6" in eu and not any(i.startswith("us.") for i in eu)
+    assert "us.anthropic.claude-sonnet-4-6" in {m.id for m in fallback_models("us-east-1")}
+
+
+def test_refused_set_clears_on_fallback_refresh_and_ignores_unlisted_ids():
+    from stache_ai_bedrock.llm import BedrockLLMProvider
+
+    class Broken:
+        def list_inference_profiles(self, **kw):
+            raise RuntimeError("denied")
+
+    class Runtime:
+        def converse(self, **kw):
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Converse")
+
+    provider, models = _provider(Broken())
+    provider.client = Runtime()
+    for model_id in ("us.amazon.nova-lite-v1:0", "made.up-model"):
+        with pytest.raises(RuntimeError):
+            provider.generate_with_model("hi", model_id)
+    assert provider._refused_models == {"us.amazon.nova-lite-v1:0"}
+    provider._models_cached_at -= 10_000   # expire the fallback cache
+    with patch("stache_ai_bedrock.llm.boto3.client", return_value=Broken()):
+        assert "us.amazon.nova-lite-v1:0" in {m.id for m in provider.get_available_models()}
+
+
+def test_callers_do_not_wait_for_a_slow_discovery():
+    import threading
+    import time as _time
+    from stache_ai_bedrock.llm import BEDROCK_ALL_MODELS, BedrockLLMProvider
+
+    started, release = threading.Event(), threading.Event()
+
+    class Slow(FakeBedrock):
+        def list_inference_profiles(self, **kw):
+            started.set()
+            release.wait(5)
+            return super().list_inference_profiles(**kw)
+
+    client = Slow([fm("anthropic.claude-sonnet-4-6", "Sonnet 4.6")],
+                  [profile("us.anthropic.claude-sonnet-4-6", "anthropic.claude-sonnet-4-6")],
+                  {"anthropic.claude-sonnet-4-6": AVAILABLE})
+    with patch("stache_ai_bedrock.llm.boto3.client", side_effect=lambda svc, **kw: client if svc == "bedrock" else object()):
+        provider = BedrockLLMProvider(_Settings())
+        first = threading.Thread(target=provider.get_available_models)
+        first.start()
+        assert started.wait(5)
+        t0 = _time.monotonic()
+        during = provider.get_available_models()          # cold start: fallback, immediately
+        assert _time.monotonic() - t0 < 1
+        assert {m.id for m in BEDROCK_ALL_MODELS} <= {m.id for m in during}
+        release.set()
+        first.join(5)
+        assert "us.anthropic.claude-sonnet-4-6" in {m.id for m in provider.get_available_models()}

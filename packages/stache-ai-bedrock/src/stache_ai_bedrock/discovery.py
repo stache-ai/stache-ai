@@ -12,6 +12,8 @@ built from the account itself:
    that newer models must be called through.
 3. ``GetFoundationModelAvailability`` per candidate: drops models whose terms
    are not accepted, or that are not authorized or entitled for this account.
+   A check that fails for a transient reason (throttling, 5xx, timeout) marks
+   the result incomplete so the caller caches it briefly, not for the full TTL.
 
 LEGACY/EOL models and non-chat models (embeddings, image, speech) are left
 out. The result is cached; callers fall back to the curated list on error.
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable
 
@@ -36,8 +39,8 @@ _NOT_CHAT = ("embed", "rerank", "guard", "safeguard", "titan-tg1")
 
 # Tiers match whole words of the model id ("gpt-oss-120b" is premium, not
 # "fast" because it ends in "20b"; "minimax" is not "mini").
-_FAST = {"haiku", "micro", "lite", "mini", "nano", "scout", "flash",
-         "1b", "3b", "4b", "8b", "9b", "11b", "12b", "14b", "20b", "30b", "32b"}
+_FAST = {"haiku", "micro", "lite", "mini", "nano", "small", "scout", "flash",
+         "1b", "3b", "4b", "7b", "8b", "9b", "11b", "12b", "14b", "20b", "30b", "32b"}
 _PREMIUM = {"opus", "premier", "large", "120b", "405b", "675b", "r1"}
 
 #: Provider display order in the picker; unknown providers sort after these.
@@ -45,10 +48,27 @@ _PROVIDER_ORDER = ("anthropic", "amazon", "openai", "meta", "mistral", "deepseek
 _TIER_ORDER = {"fast": 0, "balanced": 1, "premium": 2}
 
 
+#: Errors that mean "this model is not available to this account". Anything
+#: else from an availability check (throttling, 5xx, timeouts) is transient.
+_UNAVAILABLE_CODES = {"AccessDeniedException", "ValidationException", "ResourceNotFoundException"}
+
+#: Inference-profile id prefix: "us.", "eu.", "apac.", "jp.", "au.", "ca.",
+#: "us-gov.", "global." ...
+_PROFILE_PREFIX = re.compile(
+    r"^(?:us|us-gov|eu|apac|global|ca|jp|au|kr|in|uk|sa|me|mx|il|af)\.(?=[^.]+\.)")
+
+
 def geo_prefix(region: str) -> str:
     """Inference-profile geography for a region: us-east-1 -> "us"."""
     head = (region or "").split("-", 1)[0]
+    if (region or "").startswith("us-gov-"):
+        return "us-gov"
     return {"ap": "apac"}.get(head, head)
+
+
+def base_model_id(model_id: str) -> str:
+    """Strip an inference-profile prefix: "us.anthropic.claude-x" -> "anthropic.claude-x"."""
+    return _PROFILE_PREFIX.sub("", model_id or "", count=1)
 
 
 def tier_for(model_id: str) -> str:
@@ -64,14 +84,17 @@ def provider_key(provider_name: str | None) -> str:
     """Bedrock's providerName as a short key: "Mistral AI" -> "mistral",
     "Moonshot AI" -> "moonshot", "xAI" -> "xai"."""
     words = (provider_name or "").lower().split()
-    if len(words) > 1 and words[-1] == "ai":
+    if len(words) > 1 and words[-1] in ("ai", "labs"):
         words = words[:-1]
     return "".join(words) or "other"
 
 
 def parse_providers(raw: str | None) -> set[str] | None:
-    """"anthropic, Amazon" -> {"anthropic", "amazon"}; "*" or blank -> None (all)."""
-    names = {p.strip().lower() for p in (raw or "").split(",") if p.strip()}
+    """"anthropic, Mistral AI" -> {"anthropic", "mistral"}; "*" or blank -> None (all).
+
+    Names may be given as Bedrock reports them or as their short key.
+    """
+    names = {provider_key(p) for p in (raw or "").split(",") if p.strip()}
     return None if not names or "*" in names else names
 
 
@@ -89,45 +112,64 @@ def _is_available(availability: dict) -> bool:
 
 
 def _paginate(client, method: str, key: str, **kwargs) -> list:
-    items, token = [], None
+    items, token, seen = [], None, set()
     while True:
         page = getattr(client, method)(**kwargs, **({"nextToken": token} if token else {}))
         items.extend(page.get(key) or [])
         token = page.get("nextToken")
-        if not isinstance(token, str) or not token:
+        if not isinstance(token, str) or not token or token in seen:
             return items
+        seen.add(token)
 
 
 def _profiles_by_model(client, region: str) -> dict[str, str]:
     """Base model id -> the inference profile id to call it with.
 
-    Prefers this region's geography ("us.") over "global." so data stays in
-    the geography the operator deployed to.
+    ``ListInferenceProfiles`` only returns profiles callable from this
+    region, so any of them works. A geographic profile is preferred over
+    "global." so data stays in a geography: this region's own ("us." in
+    us-east-1) first, then any other ("jp." or "apac." in ap-northeast-1,
+    "us." in ca-central-1), then "global.".
     """
     geo = geo_prefix(region)
-    best: dict[str, str] = {}
+
+    def rank(prefix: str) -> int:
+        return 0 if prefix == geo else 2 if prefix == "global" else 1
+
+    best: dict[str, tuple[int, str]] = {}
     for profile in _paginate(client, "list_inference_profiles", "inferenceProfileSummaries",
                              typeEquals="SYSTEM_DEFINED"):
         if profile.get("status") != "ACTIVE":
             continue
         pid = profile.get("inferenceProfileId", "")
-        prefix = pid.split(".", 1)[0]
-        if prefix not in (geo, "global"):
-            continue
+        r = rank(pid.split(".", 1)[0])
         for model in profile.get("models") or []:
             base = _model_id_from_arn(model.get("modelArn", ""))
-            if base and (base not in best or prefix == geo):
-                best[base] = pid
-    return best
+            if base and (base not in best or (r, pid) < best[base]):
+                best[base] = (r, pid)
+    return {base: pid for base, (_, pid) in best.items()}
 
 
-def discover_models(client, region: str, *, providers: set[str] | None = None,
-                    availability_workers: int = 8) -> list[ModelInfo]:
+@dataclass
+class Discovery:
+    models: list[ModelInfo]
+    #: False when some availability checks failed transiently, so models may
+    #: be missing; cache it briefly.
+    complete: bool = True
+
+
+def discover_models(client, region: str, **kwargs) -> list[ModelInfo]:
+    """Chat models this account can call now, in picker order (see discover())."""
+    return discover(client, region, **kwargs).models
+
+
+def discover(client, region: str, *, providers: set[str] | None = None,
+             availability_workers: int = 8) -> Discovery:
     """Chat models this account can call now, in picker order.
 
     ``client`` is a boto3 ``bedrock`` (control plane) client; ``providers``
-    limits the result to those provider names (None = all). Raises on API
-    errors; the caller decides whether to fall back.
+    limits the result to those provider names (None = all). Raises on
+    list-API errors; the caller decides whether to fall back.
     """
     profiles = _profiles_by_model(client, region)
     candidates: list[tuple[str, dict]] = []   # (id to call, foundation model summary)
@@ -155,12 +197,17 @@ def discover_models(client, region: str, *, providers: set[str] | None = None,
         seen.setdefault(call_id, fm)
 
     def check(item):
+        """-> (call_id, fm, available, transient_failure)"""
         call_id, fm = item
         try:
-            return call_id, fm, _is_available(client.get_foundation_model_availability(modelId=fm["modelId"]))
+            return call_id, fm, _is_available(client.get_foundation_model_availability(modelId=fm["modelId"])), False
         except Exception as e:  # one model's check must not sink the list
-            logger.debug("availability check failed for %s: %s", fm.get("modelId"), e)
-            return call_id, fm, False
+            code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code")
+            if code in _UNAVAILABLE_CODES:
+                logger.debug("availability check refused for %s: %s", fm.get("modelId"), e)
+                return call_id, fm, False, False
+            logger.warning("availability check failed for %s: %s", fm.get("modelId"), e)
+            return call_id, fm, False, True
 
     with ThreadPoolExecutor(max_workers=availability_workers) as pool:
         checked = list(pool.map(check, seen.items()))
@@ -168,9 +215,9 @@ def discover_models(client, region: str, *, providers: set[str] | None = None,
     models = [
         ModelInfo(call_id, fm.get("modelName") or call_id, provider_key(fm.get("providerName")),
                   tier_for(call_id))
-        for call_id, fm, ok in checked if ok
+        for call_id, fm, ok, _ in checked if ok
     ]
-    return sort_models(models)
+    return Discovery(sort_models(models), complete=not any(t for *_, t in checked))
 
 
 def sort_models(models: Iterable[ModelInfo]) -> list[ModelInfo]:

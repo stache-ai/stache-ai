@@ -199,9 +199,9 @@ class Settings(BaseSettings):
     bedrock_llm_model: str = "anthropic.claude-3-5-sonnet-20241022-v2:0"
     bedrock_embedding_model: str = "amazon.titan-embed-text-v2:0"
     # Model picker: which Bedrock providers' models to offer (comma-separated
-    # provider names as Bedrock reports them, e.g. "anthropic,amazon"; "*" =
-    # every provider). The list itself comes from the account; see
-    # stache_ai_bedrock/discovery.py.
+    # provider names, as Bedrock reports them or short: "Mistral AI" or
+    # "mistral"; "*" or blank = every provider). The list itself comes from
+    # the account; see stache_ai_bedrock/discovery.py.
     bedrock_model_providers: str = "anthropic,amazon,openai,meta,mistral,deepseek"
 
     # ===== Reranker Configuration =====
