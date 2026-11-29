@@ -258,8 +258,9 @@ def test_control_plane_client_has_short_timeouts():
 
 def test_fallback_uses_region_geography():
     from stache_ai_bedrock.llm import fallback_models
-    eu = {m.id for m in fallback_models("eu-west-1")}
-    assert "eu.anthropic.claude-sonnet-4-6" in eu and not any(i.startswith("us.") for i in eu)
+    for region in ("eu-west-1", "ap-northeast-1", "ca-central-1"):
+        ids = {m.id for m in fallback_models(region)}
+        assert "global.anthropic.claude-sonnet-4-6" in ids and all(i.startswith("global.") for i in ids)
     assert "us.anthropic.claude-sonnet-4-6" in {m.id for m in fallback_models("us-east-1")}
 
 

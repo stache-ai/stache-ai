@@ -56,12 +56,15 @@ _CONTROL_PLANE_CONFIG = Config(connect_timeout=3, read_timeout=5,
 
 
 def fallback_models(region: str) -> List[ModelInfo]:
-    """The fallback list with profile ids for this region's geography."""
-    geo = geo_prefix(region)
-    if geo not in ("eu", "apac"):
+    """The fallback list for this region.
+
+    The curated ids are US profiles. Elsewhere only the Claude models are
+    offered, through their global. profiles (which exist for all three);
+    Nova and Llama have no profile known to exist in every geography.
+    """
+    if geo_prefix(region) == "us":
         return list(BEDROCK_ALL_MODELS)
-    return [ModelInfo(f"{geo}.{m.id[3:]}" if m.id.startswith("us.") else m.id, m.name, m.provider, m.tier)
-            for m in BEDROCK_ALL_MODELS]
+    return [ModelInfo("global." + m.id[3:], m.name, m.provider, m.tier) for m in BEDROCK_CLAUDE_MODELS]
 
 
 class BedrockLLMProvider(LLMProvider):
@@ -222,15 +225,18 @@ Answer:"""
             if refresh:
                 self._models_refreshing = True
         if refresh:
+            result = None
             try:
-                models, ttl = self._discover()
+                result = self._discover()
             finally:
+                # Store and release in one step so no caller starts a second
+                # refresh in between.
                 with self._models_lock:
+                    if result is not None:
+                        self._models_cache, self._models_ttl = result
+                        self._models_cached_at = time.monotonic()
+                        self._refused_models.clear()
                     self._models_refreshing = False
-            with self._models_lock:
-                self._models_cache, self._models_ttl = models, ttl
-                self._models_cached_at = time.monotonic()
-                self._refused_models.clear()
         with self._models_lock:
             cache = self._models_cache if self._models_cache is not None else fallback_models(self.settings.aws_region)
             models = [m for m in cache if m.id not in self._refused_models]
