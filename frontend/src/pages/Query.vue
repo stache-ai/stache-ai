@@ -26,6 +26,7 @@
               placeholder="All namespaces"
               :allow-clear="true"
               :show-all-option="true"
+              :allow-create="false"
             />
           </div>
           <div class="top-k-selector">

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { filesFromDrop, partitionFiles, relativePath, isAccepted, runPool } from './folderFiles.js'
+import { filesFromDrop, partitionFiles, relativePath, isAccepted, runPool, fileKey } from './folderFiles.js'
 
 // Minimal FileSystemEntry fakes. readEntries hands out children in batches of
 // 2 to exercise the "keep reading until empty" loop.
@@ -32,7 +32,8 @@ describe('filesFromDrop', () => {
       dirEntry('/notes/2026', [fileEntry('/notes/2026/b.pdf'), fileEntry('/notes/2026/c.txt'), fileEntry('/notes/2026/d.md')]),
       dirEntry('/notes/.git', [fileEntry('/notes/.git/config.txt')]),
     ])
-    const files = await filesFromDrop(drop(tree, fileEntry('/loose.txt')))
+    const { files, unreadable } = await filesFromDrop(drop(tree, fileEntry('/loose.txt')))
+    expect(unreadable).toBe(0)
     expect(files.map(relativePath)).toEqual([
       'notes/a.md', 'notes/2026/b.pdf', 'notes/2026/c.txt', 'notes/2026/d.md', 'loose.txt',
     ])
@@ -40,7 +41,25 @@ describe('filesFromDrop', () => {
 
   it('falls back to the flat file list without the entry API', async () => {
     const f = new File(['x'], 'a.md')
-    expect(await filesFromDrop({ items: [{}], files: [f] })).toEqual([f])
+    expect(await filesFromDrop({ items: [{}], files: [f] })).toEqual({ files: [f], unreadable: 0 })
+  })
+
+  it('skips unreadable entries without aborting the walk', async () => {
+    const broken = { isFile: true, isDirectory: false, name: 'locked.md', fullPath: '/notes/locked.md', file: (_ok, fail) => fail(new Error('denied')) }
+    const badDir = { isFile: false, isDirectory: true, name: 'sub', fullPath: '/notes/sub', createReader: () => ({ readEntries: (_ok, fail) => fail(new Error('denied')) }) }
+    const tree = dirEntry('/notes', [broken, badDir, fileEntry('/notes/ok.md')])
+    const { files, unreadable } = await filesFromDrop(drop(tree))
+    expect(files.map(relativePath)).toEqual(['notes/ok.md'])
+    expect(unreadable).toBe(2)
+  })
+})
+
+describe('fileKey', () => {
+  it('keeps different loose files that share a name', () => {
+    const a = new File(['aaa'], 'notes.md', { lastModified: 1 })
+    const b = new File(['bbbbbb'], 'notes.md', { lastModified: 2 })
+    expect(fileKey(a)).not.toBe(fileKey(b))
+    expect(fileKey(a)).toBe(fileKey(new File(['aaa'], 'notes.md', { lastModified: 1 })))
   })
 })
 

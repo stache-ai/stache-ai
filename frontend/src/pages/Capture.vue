@@ -65,6 +65,9 @@
           <span v-if="skippedCount" class="dropzone-hint">
             Skipped {{ skippedCount }} unsupported or hidden file{{ skippedCount === 1 ? '' : 's' }}
           </span>
+          <span v-if="unreadableCount" class="dropzone-hint">
+            Could not read {{ unreadableCount }} item{{ unreadableCount === 1 ? '' : 's' }} in the dropped folder
+          </span>
         </div>
       </div>
 
@@ -127,7 +130,7 @@ import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { captureThought, uploadViaPresign, uploadDocument } from '../api/client.js'
 import { fileFraction, overallPercent } from '../utils/progress.js'
-import { ACCEPTED_EXTENSIONS, filesFromDrop, partitionFiles, relativePath, runPool } from '../utils/folderFiles.js'
+import { ACCEPTED_EXTENSIONS, fileKey, filesFromDrop, partitionFiles, relativePath, runPool } from '../utils/folderFiles.js'
 import MetadataFields from '../components/MetadataFields.vue'
 import NamespaceSelector from '../components/NamespaceSelector.vue'
 
@@ -145,6 +148,7 @@ const dragOver = ref(false)
 const fileInput = ref(null)
 const folderInput = ref(null)
 const skippedCount = ref(0)
+const unreadableCount = ref(0)
 const router = useRouter()
 
 // Presigned uploads in flight at once. Each is a direct browser -> S3 PUT.
@@ -158,8 +162,8 @@ const canSubmit = computed(() => text.value.trim() || files.value.length > 0)
 const addFiles = (incoming) => {
   const { accepted, skipped } = partitionFiles(incoming)
   skippedCount.value += skipped
-  const seen = new Set(files.value.map(relativePath))
-  const fresh = accepted.filter((f) => !seen.has(relativePath(f)))
+  const seen = new Set(files.value.map(fileKey))
+  const fresh = accepted.filter((f) => !seen.has(fileKey(f)))
   if (fresh.length > 0) files.value = [...files.value, ...fresh]
 }
 
@@ -172,18 +176,22 @@ const handleFileSelect = (event) => {
 const handleDrop = async (event) => {
   dragOver.value = false
   try {
-    addFiles(await filesFromDrop(event.dataTransfer))
+    const { files: dropped, unreadable } = await filesFromDrop(event.dataTransfer)
+    unreadableCount.value += unreadable
+    addFiles(dropped)
   } catch (err) {
     result.value = { type: 'error', message: 'Could not read the dropped folder', details: err.message }
   }
 }
 
 // Files from a folder remember where they came from, so same-named files in
-// different subfolders stay distinguishable in search results.
+// different subfolders stay distinguishable in document metadata. It is
+// descriptive only, not `source_path`: that key is the CLI's source identity
+// (smart re-ingest), which a browser upload has no business claiming.
 const metadataFor = (file) => {
   const path = relativePath(file)
   if (!path.includes('/')) return metadata.value
-  return { ...(metadata.value || {}), source_path: path }
+  return { ...(metadata.value || {}), folder_path: path }
 }
 
 const removeFile = (index) => {
@@ -193,6 +201,7 @@ const removeFile = (index) => {
 const clearFiles = () => {
   files.value = []
   skippedCount.value = 0
+  unreadableCount.value = 0
   if (fileInput.value) fileInput.value.value = ''
 }
 
@@ -212,7 +221,8 @@ const handleSubmit = async () => {
     // Process files and text independently so neither is silently dropped
     // when both are present. metadata is forwarded on every path.
     const summaries = []
-    let anyFailed = false
+    const failedFiles = []   // kept in the form so a retry sends only these
+    let textFailed = false
 
     const list = files.value
     const totalFiles = list.length
@@ -246,7 +256,7 @@ const handleSubmit = async () => {
         if (err.presignUnsupported) {
           syncFiles.push(file)
         } else {
-          anyFailed = true
+          failedFiles.push(file)
           summaries.push(`${relativePath(file)}: failed (${err.response?.data?.detail || err.message})`)
         }
         sent[index] = 1
@@ -268,7 +278,7 @@ const handleSubmit = async () => {
         const uploaded = await uploadDocument(file, chunkingStrategy.value, metadataFor(file), ns, reportProgress)
         summaries.push(`${name}: ${uploaded.chunks_created ?? 0} chunk(s)`)
       } catch (err) {
-        anyFailed = true
+        failedFiles.push(file)
         summaries.push(`${name}: failed (${err.response?.data?.detail || err.message})`)
       }
     }
@@ -277,9 +287,15 @@ const handleSubmit = async () => {
       // Capture typed text as its own document. No byte-level progress on this
       // path — show an indeterminate "Saving…" line (bar stays hidden).
       progressLabel.value = 'Saving text note…'
-      const response = await captureThought(text.value, metadata.value, ns)
-      summaries.push(`Text note: ${response.chunks_created} chunk(s)`)
+      try {
+        const response = await captureThought(text.value, metadata.value, ns)
+        summaries.push(`Text note: ${response.chunks_created} chunk(s)`)
+      } catch (err) {
+        textFailed = true
+        summaries.push(`Text note: failed (${err.response?.data?.detail || err.message})`)
+      }
     }
+    const anyFailed = failedFiles.length > 0 || textFailed
 
     // Everything handed off cleanly: go watch it process.
     if (queued.length > 0 && !anyFailed && syncFiles.length === 0) {
@@ -293,13 +309,21 @@ const handleSubmit = async () => {
     }
     result.value = {
       type: anyFailed ? 'warning' : 'success',
-      message: anyFailed ? 'Some files could not be uploaded' : (hasFiles && hasText ? 'Saved files and text note' : 'Saved successfully!'),
+      message: anyFailed ? 'Some items could not be saved — press Save to retry them' : (hasFiles && hasText ? 'Saved files and text note' : 'Saved successfully!'),
       details: summaries.join(' · ')
     }
 
-    // Clear form after success; keep it after a partial failure so the
-    // message stays readable.
-    if (!anyFailed) setTimeout(clearForm, 3000)
+    // Clear form after success. After a partial failure keep only what failed,
+    // so pressing Save again retries those and doesn't re-send what landed.
+    if (!anyFailed) {
+      setTimeout(clearForm, 3000)
+    } else {
+      files.value = failedFiles
+      if (!textFailed) text.value = ''
+      skippedCount.value = 0
+      unreadableCount.value = 0
+      if (fileInput.value) fileInput.value.value = ''
+    }
   } catch (error) {
     result.value = {
       type: 'error',
@@ -317,6 +341,7 @@ const clearForm = () => {
   text.value = ''
   files.value = []
   skippedCount.value = 0
+  unreadableCount.value = 0
   namespace.value = ''
   chunkingStrategy.value = 'recursive'
   metadata.value = null

@@ -32,7 +32,7 @@
         <div v-if="loading" class="loading-state">Loading namespaces...</div>
 
         <div v-else-if="filteredTree.length === 0 && !searchQuery" class="empty-state">
-          No namespaces found. Type to create one.
+          No namespaces found.{{ allowCreate ? ' Type to create one.' : '' }}
         </div>
 
         <div v-else class="tree-container">
@@ -59,13 +59,25 @@
 
         <!-- Create new option when typing -->
         <div
-          v-if="searchQuery && !exactMatch"
+          v-if="allowCreate && normalizedQuery && !exactMatch"
           class="create-option"
-          @click="selectNamespace(searchQuery)"
+          :class="{ busy: creating }"
+          @click.stop="createAndSelect"
         >
           <span class="create-icon">+</span>
-          <span>Create "{{ searchQuery }}"</span>
+          <span>{{ creating ? `Creating "${normalizedQuery}"…` : `Create "${normalizedQuery}"` }}</span>
         </div>
+        <!-- Filters: documents can sit in a namespace the registry never
+             learned about (uploads before 0.3.5), so a typed id is still usable. -->
+        <div
+          v-if="!allowCreate && normalizedQuery && !exactMatch"
+          class="create-option"
+          @click.stop="selectNamespace(normalizedQuery)"
+        >
+          <span class="create-icon">→</span>
+          <span>Use "{{ normalizedQuery }}"</span>
+        </div>
+        <div v-if="createError" class="create-error" role="alert">{{ createError }}</div>
       </div>
     </div>
   </div>
@@ -73,7 +85,8 @@
 
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { getNamespaceTree } from '../api/client.js'
+import { getNamespaceTree, createNamespaceApi } from '../api/client.js'
+import { normalizeNamespaceId, namespaceCreatePlan, isAlreadyExists, canonicalId } from '../utils/namespaces.js'
 import NamespaceSelectorNode from './NamespaceSelectorNode.vue'
 
 const props = defineProps({
@@ -96,6 +109,12 @@ const props = defineProps({
   showAllOption: {
     type: Boolean,
     default: false
+  },
+  // Offer "Create <name>" for a namespace that doesn't exist yet. Off for
+  // filters (Query), where picking a missing namespace just finds nothing.
+  allowCreate: {
+    type: Boolean,
+    default: true
   }
 })
 
@@ -107,6 +126,9 @@ const dropdownOpen = ref(false)
 const searchQuery = ref('')
 const loading = ref(false)
 const namespaceTree = ref([])
+const creating = ref(false)
+const createError = ref('')
+const normalizedQuery = computed(() => normalizeNamespaceId(searchQuery.value))
 
 const displayValue = computed(() => {
   if (!props.modelValue) return props.placeholder
@@ -159,13 +181,45 @@ const filteredTree = computed(() => {
 })
 
 const exactMatch = computed(() => {
-  if (!searchQuery.value) return true
+  const query = normalizedQuery.value.toLowerCase()
+  if (!query) return true
   const flat = flattenTree(namespaceTree.value)
   return flat.some(node =>
-    node.id.toLowerCase() === searchQuery.value.toLowerCase() ||
-    node.name.toLowerCase() === searchQuery.value.toLowerCase()
+    node.id.toLowerCase() === query ||
+    node.name.toLowerCase() === query
   )
 })
+
+// Register the namespace (and any missing parents) BEFORE selecting it, so
+// documents never land in a namespace the registry doesn't know about. Goes
+// through POST /api/namespaces, which authorizes create_namespace.
+const createAndSelect = async () => {
+  if (creating.value) return
+  const id = normalizedQuery.value
+  if (!id) return
+  creating.value = true
+  createError.value = ''
+  try {
+    const existing = flattenTree(namespaceTree.value).map((node) => node.id)
+    const plan = namespaceCreatePlan(id, existing)
+    for (const payload of plan) {
+      try {
+        await createNamespaceApi(payload)
+      } catch (err) {
+        if (!isAlreadyExists(err)) throw err
+      }
+    }
+    selectNamespace(plan.length ? plan[plan.length - 1].id : canonicalId(id, existing))
+  } catch (err) {
+    const detail = err.response?.data?.detail
+    const reason = typeof detail === 'string' ? detail
+      : Array.isArray(detail) ? detail.map((d) => d.msg).filter(Boolean).join('; ')
+      : err.message
+    createError.value = `Could not create "${id}": ${reason || 'request failed'}`
+  } finally {
+    creating.value = false
+  }
+}
 
 const loadNamespaces = async () => {
   loading.value = true
@@ -183,6 +237,7 @@ const loadNamespaces = async () => {
 
 const toggleDropdown = () => {
   dropdownOpen.value = !dropdownOpen.value
+  createError.value = ''
   if (dropdownOpen.value) {
     loadNamespaces()
     nextTick(() => {
@@ -381,6 +436,17 @@ label {
 .create-option:hover {
   background: #f0f4ff;
   border-radius: 0 0 6px 6px;
+}
+
+.create-option.busy {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+.create-error {
+  padding: 0.5rem 0.75rem;
+  color: #991b1b;
+  font-size: 0.85rem;
 }
 
 .create-icon {

@@ -14,7 +14,7 @@ features the server has. It must therefore be:
 import logging
 from importlib.metadata import PackageNotFoundError, version
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, HTTPException, Response
 
 from stache_ai.config import settings
 
@@ -37,27 +37,46 @@ def _server_version() -> str | None:
         return None
 
 
+def _clean(value: str | None) -> str | None:
+    """Blank strings are unset: advertise null, never ""."""
+    if isinstance(value, str):
+        value = value.strip()
+    return value or None
+
+
+def _cognito_domain() -> str | None:
+    domain = _clean(settings.client_cognito_domain) or ""
+    return _clean(domain.removeprefix("https://").removeprefix("http://").rstrip("/"))
+
+
 def _auth_provider() -> str:
-    if settings.client_auth_provider:
-        return settings.client_auth_provider
-    if settings.client_cognito_domain and settings.client_cognito_client_id:
+    explicit = _clean(settings.client_auth_provider)
+    if explicit:
+        return explicit.lower()
+    if _cognito_domain() and _clean(settings.client_cognito_client_id):
         return "cognito"
     return "none"
+
+
+class MisconfiguredClientAuth(Exception):
+    """Cognito is selected but its domain or client id is missing."""
 
 
 def build_client_config() -> dict:
     provider = _auth_provider()
     auth: dict = {"provider": provider}
     if provider == "cognito":
-        domain = (settings.client_cognito_domain or "").strip()
-        domain = domain.removeprefix("https://").removeprefix("http://").rstrip("/")
-        if not domain or not settings.client_cognito_client_id:
-            # Misconfigured: say so rather than advertise a login that can't work.
-            logger.warning("client-config: cognito selected but CLIENT_COGNITO_DOMAIN/"
-                           "CLIENT_COGNITO_CLIENT_ID unset")
+        domain = _cognito_domain()
+        client_id = _clean(settings.client_cognito_client_id)
+        if not domain or not client_id:
+            # Advertising a login that cannot work is worse than no answer:
+            # the client would open a broken Hosted UI. Fail loudly instead.
+            raise MisconfiguredClientAuth(
+                "CLIENT_AUTH_PROVIDER=cognito but CLIENT_COGNITO_DOMAIN/"
+                "CLIENT_COGNITO_CLIENT_ID are not both set")
         auth["cognito"] = {
-            "domain": domain or None,
-            "client_id": settings.client_cognito_client_id,
+            "domain": domain,
+            "client_id": client_id,
             "region": settings.aws_region,
             "scopes": settings.client_cognito_scopes.split(),
             "redirect_uri": NATIVE_REDIRECT_URI,
@@ -66,10 +85,10 @@ def build_client_config() -> dict:
 
     return {
         "schema": SCHEMA_VERSION,
-        "name": settings.client_display_name,
+        "name": _clean(settings.client_display_name),
         "server_version": _server_version(),
-        "api_url": settings.client_api_url,
-        "account_url": settings.client_account_url,
+        "api_url": _clean(settings.client_api_url),
+        "account_url": _clean(settings.client_account_url),
         "auth": auth,
         "features": {
             "trash": settings.soft_delete_enabled,
@@ -84,5 +103,11 @@ def build_client_config() -> dict:
 async def client_config(response: Response):
     """Public client configuration for native apps (no auth, no provider calls)."""
     # Short cache: config changes (e.g. a new app client) should reach clients quickly.
+    try:
+        config = build_client_config()
+    except MisconfiguredClientAuth as e:
+        logger.error("client-config: %s", e)
+        raise HTTPException(status_code=503, detail="Server sign-in is not configured",
+                            headers={"Cache-Control": "no-store"})
     response.headers["Cache-Control"] = "public, max-age=300"
-    return build_client_config()
+    return config

@@ -18,8 +18,11 @@ RESERVED_METADATA_KEYS = {"content_hash"}
 # resolves via the namespace's GSI2 to whatever document already owns that path
 # and, on a hash mismatch, soft-deletes it (see middleware/guards/
 # deduplication.py). They are therefore stripped at every web ingress and
-# preserved only where ``allow_source_identity=True`` - the trusted CLI/API
-# /ingest path (finding SANITIZER F2).
+# preserved only where ``allow_source_identity=True`` - the /ingest path
+# (finding SANITIZER F2). Note the web app ALSO uploads through /ingest
+# (presigned flow); it simply never sends these keys. /ingest cannot tell the
+# two callers apart, so a hand-crafted request can still set source_path on a
+# namespace the caller is already authorized to write.
 SOURCE_IDENTITY_KEYS = {"source_path", "file_size", "file_modified_at"}
 
 
