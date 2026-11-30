@@ -6,9 +6,12 @@ for on-demand access to Claude 3.5+ and 4.x models.
 """
 
 import logging
+import threading
+import time
 from typing import List, Dict, Any
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from stache_ai.providers.base import LLMProvider, ModelInfo
@@ -17,61 +20,51 @@ from stache_ai.providers.tool_types import (
 )
 from stache_ai.config import Settings
 
+from .discovery import base_model_id, discover, geo_prefix, parse_providers, sort_models
+
 logger = logging.getLogger(__name__)
 
-# Curated list of Claude models available via Bedrock inference profiles
-# Sorted by capability tier
+# Fallback picker list, used only when the account can't be asked (see
+# discovery.py): models that were ACTIVE in us-east-1 as of 2026-11. The live
+# list comes from the account and also includes newer models once their terms
+# are accepted.
 BEDROCK_CLAUDE_MODELS = [
-    # Fast & cheap
-    ModelInfo("us.anthropic.claude-3-haiku-20240307-v1:0", "Claude 3 Haiku", "anthropic", "fast"),
-    ModelInfo("us.anthropic.claude-3-5-haiku-20241022-v1:0", "Claude 3.5 Haiku", "anthropic", "fast"),
     ModelInfo("us.anthropic.claude-haiku-4-5-20251001-v1:0", "Claude Haiku 4.5", "anthropic", "fast"),
-    # Balanced
-    ModelInfo("us.anthropic.claude-3-5-sonnet-20241022-v2:0", "Claude 3.5 Sonnet v2", "anthropic", "balanced"),
-    ModelInfo("us.anthropic.claude-3-7-sonnet-20250219-v1:0", "Claude 3.7 Sonnet", "anthropic", "balanced"),
-    ModelInfo("us.anthropic.claude-sonnet-4-20250514-v1:0", "Claude Sonnet 4", "anthropic", "balanced"),
-    ModelInfo("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "Claude Sonnet 4.5", "anthropic", "balanced"),
-    # Premium
-    ModelInfo("us.anthropic.claude-3-opus-20240229-v1:0", "Claude 3 Opus", "anthropic", "premium"),
-    ModelInfo("us.anthropic.claude-opus-4-20250514-v1:0", "Claude Opus 4", "anthropic", "premium"),
-    ModelInfo("us.anthropic.claude-opus-4-1-20250805-v1:0", "Claude Opus 4.1", "anthropic", "premium"),
+    ModelInfo("us.anthropic.claude-sonnet-4-6", "Claude Sonnet 4.6", "anthropic", "balanced"),
     ModelInfo("us.anthropic.claude-opus-4-5-20251101-v1:0", "Claude Opus 4.5", "anthropic", "premium"),
 ]
 
-# Non-Anthropic Bedrock models
 BEDROCK_OTHER_MODELS = [
-    # Amazon Titan & Nova - Fast
-    ModelInfo("amazon.titan-text-express-v1", "Titan Text Express", "amazon", "fast"),
     ModelInfo("us.amazon.nova-micro-v1:0", "Amazon Nova Micro", "amazon", "fast"),
     ModelInfo("us.amazon.nova-lite-v1:0", "Amazon Nova Lite", "amazon", "fast"),
-    # Amazon - Balanced
-    ModelInfo("amazon.titan-text-premier-v1:0", "Titan Text Premier", "amazon", "balanced"),
     ModelInfo("us.amazon.nova-pro-v1:0", "Amazon Nova Pro", "amazon", "balanced"),
-    # Meta Llama - Fast
-    ModelInfo("meta.llama3-8b-instruct-v1:0", "Llama 3 8B Instruct", "meta", "fast"),
-    # Meta Llama - Balanced
-    ModelInfo("meta.llama3-70b-instruct-v1:0", "Llama 3 70B Instruct", "meta", "balanced"),
-    ModelInfo("us.meta.llama3-2-90b-instruct-v1:0", "Llama 3.2 90B Instruct", "meta", "balanced"),
-    # Meta Llama - Premium
-    ModelInfo("meta.llama3-1-405b-instruct-v1:0", "Llama 3.1 405B Instruct", "meta", "premium"),
-    # Mistral - Fast
-    ModelInfo("mistral.mistral-7b-instruct-v0:2", "Mistral 7B Instruct", "mistral", "fast"),
-    # Mistral - Balanced
-    ModelInfo("mistral.mixtral-8x7b-instruct-v0:1", "Mixtral 8x7B Instruct", "mistral", "balanced"),
-    # Mistral - Premium
-    ModelInfo("mistral.mistral-large-2402-v1:0", "Mistral Large", "mistral", "premium"),
-    # Cohere - Balanced
-    ModelInfo("cohere.command-r-v1:0", "Cohere Command R", "cohere", "balanced"),
-    # Cohere - Premium
-    ModelInfo("cohere.command-r-plus-v1:0", "Cohere Command R+", "cohere", "premium"),
-    # AI21 - Balanced
-    ModelInfo("ai21.jamba-1-5-mini-v1:0", "AI21 Jamba 1.5 Mini", "ai21", "balanced"),
-    # AI21 - Premium
-    ModelInfo("ai21.jamba-1-5-large-v1:0", "AI21 Jamba 1.5 Large", "ai21", "premium"),
+    ModelInfo("openai.gpt-oss-120b-1:0", "gpt-oss-120b", "openai", "premium"),
+    ModelInfo("us.meta.llama3-3-70b-instruct-v1:0", "Llama 3.3 70B Instruct", "meta", "balanced"),
 ]
 
-# Combined list of all Bedrock models
 BEDROCK_ALL_MODELS = BEDROCK_CLAUDE_MODELS + BEDROCK_OTHER_MODELS
+
+#: How long a discovered model list is reused before asking the account again.
+MODEL_DISCOVERY_TTL_SECONDS = 3600
+#: After a failed or incomplete discovery, wait this long before trying again.
+MODEL_DISCOVERY_RETRY_SECONDS = 300
+#: The picker must answer fast even when the control plane is unreachable
+#: (e.g. a private subnet with only a bedrock-runtime endpoint): fail over to
+#: the fallback list in seconds, not minutes.
+_CONTROL_PLANE_CONFIG = Config(connect_timeout=3, read_timeout=5,
+                               retries={"max_attempts": 2, "mode": "standard"})
+
+
+def fallback_models(region: str) -> List[ModelInfo]:
+    """The fallback list for this region.
+
+    The curated ids are US profiles. Elsewhere only the Claude models are
+    offered, through their global. profiles (which exist for all three);
+    Nova and Llama have no profile known to exist in every geography.
+    """
+    if geo_prefix(region) == "us":
+        return list(BEDROCK_ALL_MODELS)
+    return [ModelInfo("global." + m.id[3:], m.name, m.provider, m.tier) for m in BEDROCK_CLAUDE_MODELS]
 
 
 class BedrockLLMProvider(LLMProvider):
@@ -84,6 +77,9 @@ class BedrockLLMProvider(LLMProvider):
 
     Required IAM permissions:
     - bedrock:InvokeModel
+    - for the model picker (optional; without them it shows a fallback list):
+      bedrock:ListFoundationModels, bedrock:ListInferenceProfiles,
+      bedrock:GetFoundationModelAvailability
 
     Note: Newer Claude models require inference profile IDs (e.g., us.anthropic.claude-*)
     not direct model IDs (e.g., anthropic.claude-*). Use list-inference-profiles to find
@@ -97,6 +93,14 @@ class BedrockLLMProvider(LLMProvider):
             region_name=settings.aws_region
         )
         self.model_id = settings.bedrock_llm_model
+        self._models_cache: List[ModelInfo] | None = None
+        self._models_cached_at = 0.0
+        self._models_ttl = 0.0
+        self._models_lock = threading.Lock()
+        self._models_refreshing = False
+        # Listed models that were refused when called (AWS's availability
+        # check is not complete): hidden until the next refresh.
+        self._refused_models: set[str] = set()
         logger.info(f"Bedrock LLM provider initialized: {self.model_id}")
 
     def generate(self, prompt: str, *, context=None, **kwargs) -> str:
@@ -207,8 +211,57 @@ Question: {query}
 Answer:"""
 
     def get_available_models(self) -> List[ModelInfo]:
-        """Get list of all models available via Bedrock"""
-        return BEDROCK_ALL_MODELS
+        """Chat models this account can call now (cached), else the fallback list.
+
+        The configured default model is always included so the picker can
+        show the current selection.
+        """
+        # Discovery runs outside the lock: one caller refreshes while the others
+        # get the previous list (or the fallback on a cold start) immediately.
+        with self._models_lock:
+            stale = (self._models_cache is None
+                     or time.monotonic() - self._models_cached_at >= self._models_ttl)
+            refresh = stale and not self._models_refreshing
+            if refresh:
+                self._models_refreshing = True
+        if refresh:
+            result = None
+            try:
+                result = self._discover()
+            finally:
+                # Store and release in one step so no caller starts a second
+                # refresh in between.
+                with self._models_lock:
+                    if result is not None:
+                        self._models_cache, self._models_ttl = result
+                        self._models_cached_at = time.monotonic()
+                        self._refused_models.clear()
+                    self._models_refreshing = False
+        with self._models_lock:
+            cache = self._models_cache if self._models_cache is not None else fallback_models(self.settings.aws_region)
+            models = [m for m in cache if m.id not in self._refused_models]
+        default = base_model_id(self.model_id or "")
+        if self.model_id and not any(base_model_id(m.id) == default for m in models):
+            models = sort_models(models + [ModelInfo(self.model_id, self.model_id, "configured", "balanced")])
+        return models
+
+    def _discover(self) -> tuple[List[ModelInfo], float]:
+        """(models, ttl): the account's models, or the fallback list on failure."""
+        region = self.settings.aws_region
+        try:
+            control = boto3.client('bedrock', region_name=region, config=_CONTROL_PLANE_CONFIG)
+            found = discover(control, region,
+                             providers=parse_providers(getattr(self.settings, "bedrock_model_providers", None)))
+            if not found.models:
+                raise RuntimeError("no callable chat models found (check the bedrock:List*/"
+                                   "GetFoundationModelAvailability permissions and the provider list)")
+            if not found.complete:
+                logger.warning("Bedrock model discovery incomplete; retrying in %ss", MODEL_DISCOVERY_RETRY_SECONDS)
+                return found.models, MODEL_DISCOVERY_RETRY_SECONDS
+            return found.models, MODEL_DISCOVERY_TTL_SECONDS
+        except Exception as e:
+            logger.warning(f"Bedrock model discovery failed, using fallback list: {e}")
+            return fallback_models(region), MODEL_DISCOVERY_RETRY_SECONDS
 
     def get_default_model(self) -> str:
         """Get the configured default model"""
@@ -286,10 +339,16 @@ Answer:"""
             error_code = e.response['Error']['Code']
             error_msg = e.response['Error'].get('Message', str(e))
 
-            if error_code == 'AccessDeniedException':
+            if error_code in ('AccessDeniedException', 'ResourceNotFoundException'):
+                # Not enabled for this account, LEGACY, or end of life. Hide it
+                # from the picker; AWS's message says which.
+                if model_id != self.model_id:
+                    with self._models_lock:
+                        # Only ids the picker offers, so the set stays bounded.
+                        if self._models_cache and any(m.id == model_id for m in self._models_cache):
+                            self._refused_models.add(model_id)
                 raise RuntimeError(
-                    f"Access denied to Bedrock model '{model_id}'. "
-                    "Ensure the model is enabled in your AWS account and IAM permissions are configured."
+                    f"Bedrock model '{model_id}' is not available: {error_msg}"
                 ) from e
             elif error_code == 'ValidationException':
                 if 'inference profile' in error_msg.lower():

@@ -80,6 +80,15 @@ The Bedrock provider requires specific IAM permissions for model invocation.
     {
       "Effect": "Allow",
       "Action": [
+        "bedrock:ListFoundationModels",
+        "bedrock:ListInferenceProfiles",
+        "bedrock:GetFoundationModelAvailability"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
         "aws-marketplace:ViewSubscriptions",
         "aws-marketplace:Subscribe"
       ],
@@ -88,6 +97,10 @@ The Bedrock provider requires specific IAM permissions for model invocation.
   ]
 }
 ```
+
+The three `bedrock:List*`/`GetFoundationModelAvailability` actions let the model
+picker show the chat models this account can actually call. Without them the
+picker falls back to a short built-in list (a warning is logged).
 
 ### Why `Resource: "*"`?
 
@@ -115,6 +128,13 @@ Resources:
                 - bedrock:InvokeModelWithResponseStream
                 - bedrock:Converse
               Resource: '*'
+            # Model picker: list the account's callable models (read-only)
+            - Effect: Allow
+              Action:
+                - bedrock:ListFoundationModels
+                - bedrock:ListInferenceProfiles
+                - bedrock:GetFoundationModelAvailability
+              Resource: '*'
             - Effect: Allow
               Action:
                 - aws-marketplace:ViewSubscriptions
@@ -132,6 +152,17 @@ data "aws_iam_policy_document" "bedrock" {
       "bedrock:InvokeModel",
       "bedrock:InvokeModelWithResponseStream",
       "bedrock:Converse"
+    ]
+    resources = ["*"]
+  }
+
+  # Model picker: list the account's callable models (read-only)
+  statement {
+    effect = "Allow"
+    actions = [
+      "bedrock:ListFoundationModels",
+      "bedrock:ListInferenceProfiles",
+      "bedrock:GetFoundationModelAvailability"
     ]
     resources = ["*"]
   }

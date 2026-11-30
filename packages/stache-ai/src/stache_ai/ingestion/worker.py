@@ -129,8 +129,8 @@ def make_worker(jobstore, blobstore, notifier, pipeline):
                         progress_callback=on_progress,
                     )
 
-            # Result keys: `doc_id` and (for text) `action` ("skipped" == dedup hit).
-            # ingest_file omits `action`; .get(...) => None => DONE.
+            # Result keys: `doc_id` and `action` ("skipped" == dedup hit or a
+            # guard block); anything else is DONE.
             doc_id = result["doc_id"]
             status = JobStatus.SKIPPED if result.get("action") == "skipped" else JobStatus.DONE
             jobstore.update(

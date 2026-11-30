@@ -26,11 +26,15 @@
           @drop.prevent="handleDrop"
           @click="$refs.fileInput.click()"
         >
+          <!-- The inputs live inside the dropzone, so a programmatic .click() on
+               them bubbles to it; without .stop the dropzone's own handler
+               then opens the FILE picker over the folder picker. -->
           <input
             ref="fileInput"
             type="file"
             multiple
             :accept="ACCEPTED_EXTENSIONS.join(',')"
+            @click.stop
             @change="handleFileSelect"
             style="display: none"
           />
@@ -39,6 +43,7 @@
             type="file"
             webkitdirectory
             multiple
+            @click.stop
             @change="handleFileSelect"
             style="display: none"
           />

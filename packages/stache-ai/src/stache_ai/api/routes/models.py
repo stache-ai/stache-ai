@@ -1,5 +1,6 @@
 """Model selection endpoints - Dynamic model listing based on LLM provider"""
 
+import asyncio
 import logging
 
 from fastapi import APIRouter
@@ -22,7 +23,9 @@ async def list_models() -> dict:
     pipeline = get_pipeline()
     llm_provider = pipeline.llm_provider
 
-    models = llm_provider.get_available_models()
+    # May call the provider's API (Bedrock discovers models per account), so
+    # keep it off the event loop.
+    models = await asyncio.to_thread(llm_provider.get_available_models)
     default_model = llm_provider.get_default_model()
 
     # Group models by tier for frontend display

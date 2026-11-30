@@ -157,6 +157,11 @@ def _persist_extracted_text(context, text: "str | None") -> "str | None":
         return None
 
 
+#: ``context.custom`` key: byte size of the uploaded file on the ingest_file
+#: path (guards may cap on it; the text they see is only what was extracted).
+SOURCE_FILE_BYTES_KEY = "ingest.source_file_bytes"
+
+
 class _IngestionSkipped(Exception):
     """Internal marker handed to ErrorProcessors when an ingestion returns a
     SKIP (deduplication / guard block) instead of raising.
@@ -570,6 +575,200 @@ class RAGPipeline:
             if guard_result.metadata:
                 metadata.update(guard_result.metadata)
 
+    # ------------------------------------------------------------------
+    # Ingest lifecycle shared by ingest_text and ingest_file: guards and
+    # identifier reservation before any AI work, completion on success,
+    # cleanup on failure.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _skip_state(metadata, doc_id, ns) -> dict[str, Any]:
+        return {"metadata": metadata, "doc_id": doc_id, "namespace": ns,
+                "vectors_inserted": False, "chunk_ids": []}
+
+    def _identifier_kwargs(self, metadata: dict[str, Any], ns: str, content_hash: str) -> dict[str, Any]:
+        return {"content_hash": content_hash, "filename": metadata.get("filename", "text"),
+                "namespace": ns, "source_path": metadata.get("source_path")}
+
+    def _identifier_holder_is_gone(self, existing: dict[str, Any], ns: str, context) -> bool:
+        """True when a completed reservation points at a document that is no
+        longer active (deleted, in trash, or purged), so it may be taken over.
+
+        Reservations are released only on a failed ingest, never on delete, so
+        without this a deleted file could never be uploaded again.
+        """
+        try:
+            doc = self.document_index_provider.get_document(
+                existing["doc_id"], existing.get("namespace") or ns, context=context)
+        except Exception:
+            logger.warning("identifier holder lookup failed; treating as present", exc_info=True)
+            return False
+        return not doc or doc.get("status", "active") != "active"
+
+    async def _guard_and_reserve(
+        self,
+        text: str,
+        metadata: dict[str, Any],
+        ns: str,
+        doc_id: str,
+        context: "RequestContext",
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Run the ingest guards, then reserve the dedup identifier.
+
+        Returns ``(skip_result, previous_doc_id)``. ``skip_result`` is the SKIP
+        result dict to return when a guard rejects or the content is a
+        duplicate, else None. ``metadata`` is updated in place (content_hash,
+        and _previous_doc_id/_deleted_at_ms on a REINGEST_VERSION).
+
+        A guard that raises runs the ErrorProcessor seam before the error
+        propagates, so an earlier guard's side effects are undone: a quota
+        reservation is released, and an old version the dedup guard already
+        moved to trash is restored.
+        """
+        # Step 1: Run IngestGuards (pre-enrichment validation including dedup)
+        previous_doc_id = None
+        for guard in self.ingest_guards:
+            try:
+                guard_result = await guard.validate(text, metadata, context)
+            except Exception as e:
+                if guard.on_error == "reject":
+                    logger.error(f"Guard {guard.__class__.__name__} failed: {e}")
+                    await self._run_error_processors(e, context, self._skip_state(metadata, doc_id, ns))
+                    raise
+                logger.warning(f"Guard {guard.__class__.__name__} failed (continuing): {e}")
+                continue
+
+            if guard_result.action == "reject":
+                logger.info(
+                    f"Ingestion blocked by guard: {guard.__class__.__name__}",
+                    extra={"reason": guard_result.reason}
+                )
+                # SKIP is a normal return, not an exception, so it would bypass
+                # the ErrorProcessor cleanup seam. Run it here so any guard that
+                # reserved state before this reject gets the same release hook
+                # it gets on the exception path.
+                await self._run_error_processors(
+                    _IngestionSkipped(guard_result.reason or "blocked by guard"),
+                    context,
+                    self._skip_state(metadata, doc_id, ns),
+                )
+                return IngestionResult(
+                    action=IngestionAction.SKIP,
+                    doc_id=guard_result.metadata.get("existing_doc_id", doc_id) if guard_result.metadata else doc_id,
+                    namespace=ns,
+                    chunks_created=0,
+                    reason=guard_result.reason or "blocked by guard",
+                    content_hash=guard_result.metadata.get("content_hash", "") if guard_result.metadata else "",
+                ).to_dict(), None
+
+            # Merge guard metadata (including content_hash, _reingest_version)
+            if guard_result.metadata:
+                metadata.update(guard_result.metadata)
+                if guard_result.metadata.get("_reingest_version"):
+                    previous_doc_id = guard_result.metadata.get("_previous_doc_id")
+
+        # Step 2: Reserve identifier (atomic, prevents race conditions)
+        content_hash = metadata.get("content_hash")  # Attached by DeduplicationGuard
+        if self.config.dedup_enabled and self.document_index_provider and content_hash:
+            # For REINGEST_VERSION, don't reserve (identifier already exists for old version)
+            if not metadata.get("_reingest_version"):
+                ident = self._identifier_kwargs(metadata, ns, content_hash)
+
+                def reserve() -> bool:
+                    return self.document_index_provider.reserve_identifier(
+                        doc_id=doc_id,
+                        file_size=metadata.get("file_size"),
+                        file_modified_at=metadata.get("file_modified_at"),
+                        context=context,
+                        **ident,
+                    )
+
+                reserved = reserve()
+                existing = None
+                if not reserved:
+                    existing = self.document_index_provider.get_document_by_identifier(
+                        context=context, **ident)
+                    if existing and self._identifier_holder_is_gone(existing, ns, context):
+                        # The earlier copy was deleted: take the identifier over.
+                        logger.info("Reclaiming identifier of deleted document",
+                                    extra={"previous_doc_id": existing["doc_id"], "namespace": ns})
+                        try:
+                            self.document_index_provider.release_identifier(context=context, **ident)
+                        except Exception:
+                            logger.warning("release of stale identifier failed", exc_info=True)
+                        reserved = reserve()
+                        existing = None if reserved else self.document_index_provider.get_document_by_identifier(
+                            context=context, **ident)
+
+                if not reserved and existing:
+                    # Dedup SKIP is a normal return, not an exception, so it
+                    # would bypass the ErrorProcessor cleanup seam. Run it here
+                    # so any guard that reserved state (before Step 2 detected
+                    # the duplicate) gets the same release hook it gets on the
+                    # exception path.
+                    await self._run_error_processors(
+                        _IngestionSkipped("duplicate detected during reservation"),
+                        context,
+                        self._skip_state(metadata, doc_id, ns),
+                    )
+                    return IngestionResult(
+                        action=IngestionAction.SKIP,
+                        doc_id=existing["doc_id"],
+                        namespace=ns,
+                        chunks_created=0,
+                        reason="duplicate detected during reservation",
+                        content_hash=content_hash,
+                    ).to_dict(), None
+
+        # Clean up internal metadata flags (before enrichers see them)
+        metadata.pop("_reingest_version", None)
+        deleted_at_ms = metadata.pop("_deleted_at_ms", None)  # Save for error recovery
+        if previous_doc_id:
+            # Store in metadata for error recovery but don't pass to enrichers
+            metadata["_previous_doc_id"] = previous_doc_id
+            metadata["_deleted_at_ms"] = deleted_at_ms
+        return None, previous_doc_id
+
+    def _complete_reservation(self, metadata, ns, doc_id, chunk_ids, content_hash, previous_doc_id, context) -> None:
+        """Mark the identifier reservation complete (not for REINGEST_VERSION)."""
+        if self.config.dedup_enabled and self.document_index_provider and content_hash:
+            if not previous_doc_id:  # New document, not version update
+                self.document_index_provider.complete_identifier_reservation(
+                    doc_id=doc_id,
+                    chunk_count=len(chunk_ids),
+                    context=context,
+                    **self._identifier_kwargs(metadata, ns, content_hash),
+                )
+
+    async def _cleanup_failed_ingest(self, error, context, partial_state, content_hash, previous_doc_id) -> None:
+        """Undo a failed ingest: ErrorProcessors (e.g. restore the old version
+        on a failed REINGEST_VERSION, release quota), release the identifier
+        reservation, and delete any vectors already inserted."""
+        await self._run_error_processors(error, context, partial_state)
+
+        metadata = partial_state.get("metadata") or {}
+        ns = partial_state.get("namespace")
+        # Release identifier reservation on failure
+        if self.config.dedup_enabled and self.document_index_provider and content_hash:
+            if not previous_doc_id:  # Only release if not REINGEST_VERSION
+                try:
+                    self.document_index_provider.release_identifier(
+                        context=context, **self._identifier_kwargs(metadata, ns, content_hash))
+                except Exception as cleanup_error:
+                    logger.error(f"Failed to release identifier: {cleanup_error}")
+
+        # Attempt vector cleanup if partially inserted
+        chunk_ids = partial_state.get("chunk_ids") or []
+        if partial_state.get("vectors_inserted") and chunk_ids:
+            try:
+                await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: self.documents_provider.delete(chunk_ids, ns, context=context)
+                )
+                logger.info(f"Cleaned up {len(chunk_ids)} orphaned vectors after error")
+            except Exception as cleanup_error:
+                logger.error(f"Failed to cleanup orphaned vectors: {cleanup_error}")
+
     async def ingest_text(
         self,
         text: str,
@@ -641,116 +840,11 @@ class RAGPipeline:
         context.custom["config"] = self.config
         context.custom["namespace_provider"] = self._get_namespace_provider()
 
-        # Step 1: Run IngestGuards (pre-enrichment validation including dedup)
-        previous_doc_id = None
-        for guard in self.ingest_guards:
-            try:
-                guard_result = await guard.validate(text, metadata, context)
-
-                if guard_result.action == "reject":
-                    logger.info(
-                        f"Ingestion blocked by guard: {guard.__class__.__name__}",
-                        extra={"reason": guard_result.reason}
-                    )
-
-                    # SKIP is a normal return, not an exception, so it would
-                    # bypass the ErrorProcessor cleanup seam. Run it here so any
-                    # guard that reserved state before this reject gets the same
-                    # release hook it gets on the exception path.
-                    await self._run_error_processors(
-                        _IngestionSkipped(guard_result.reason or "blocked by guard"),
-                        context,
-                        {
-                            "metadata": metadata,
-                            "doc_id": doc_id,
-                            "namespace": ns,
-                            "vectors_inserted": False,
-                            "chunk_ids": [],
-                        },
-                    )
-
-                    return IngestionResult(
-                        action=IngestionAction.SKIP,
-                        doc_id=guard_result.metadata.get("existing_doc_id", doc_id) if guard_result.metadata else doc_id,
-                        namespace=ns,
-                        chunks_created=0,
-                        reason=guard_result.reason or "blocked by guard",
-                        content_hash=guard_result.metadata.get("content_hash", "") if guard_result.metadata else "",
-                    ).to_dict()
-
-                # Merge guard metadata (including content_hash, _reingest_version)
-                if guard_result.metadata:
-                    metadata.update(guard_result.metadata)
-                    if guard_result.metadata.get("_reingest_version"):
-                        previous_doc_id = guard_result.metadata.get("_previous_doc_id")
-
-            except Exception as e:
-                if guard.on_error == "reject":
-                    logger.error(f"Guard {guard.__class__.__name__} failed: {e}")
-                    raise
-                else:
-                    logger.warning(f"Guard {guard.__class__.__name__} failed (continuing): {e}")
-
-        # Step 2: Reserve identifier (atomic, prevents race conditions)
+        # Steps 1-2: guards and identifier reservation
+        skip, previous_doc_id = await self._guard_and_reserve(text, metadata, ns, doc_id, context)
+        if skip is not None:
+            return skip
         content_hash = metadata.get("content_hash")  # Attached by DeduplicationGuard
-        if self.config.dedup_enabled and self.document_index_provider and content_hash:
-            # For REINGEST_VERSION, don't reserve (identifier already exists for old version)
-            if not metadata.get("_reingest_version"):
-                reserved = self.document_index_provider.reserve_identifier(
-                    content_hash=content_hash,
-                    filename=metadata.get("filename", "text"),
-                    namespace=ns,
-                    doc_id=doc_id,
-                    source_path=metadata.get("source_path"),
-                    file_size=metadata.get("file_size"),
-                    file_modified_at=metadata.get("file_modified_at"),
-                    context=context,
-                )
-
-                if not reserved:
-                    # Race condition: another request reserved this identifier
-                    existing = self.document_index_provider.get_document_by_identifier(
-                        content_hash=content_hash,
-                        filename=metadata.get("filename", "text"),
-                        namespace=ns,
-                        source_path=metadata.get("source_path"),
-                        context=context,
-                    )
-
-                    if existing:
-                        # Dedup SKIP is a normal return, not an exception, so it
-                        # would bypass the ErrorProcessor cleanup seam. Run it
-                        # here so any guard that reserved state (before Step 2
-                        # detected the concurrent duplicate) gets the same
-                        # release hook it gets on the exception path.
-                        await self._run_error_processors(
-                            _IngestionSkipped("duplicate detected during reservation"),
-                            context,
-                            {
-                                "metadata": metadata,
-                                "doc_id": doc_id,
-                                "namespace": ns,
-                                "vectors_inserted": False,
-                                "chunk_ids": [],
-                            },
-                        )
-
-                        return IngestionResult(
-                            action=IngestionAction.SKIP,
-                            doc_id=existing["doc_id"],
-                            namespace=ns,
-                            chunks_created=0,
-                            reason="duplicate detected during reservation",
-                            content_hash=content_hash,
-                        ).to_dict()
-
-        # Clean up internal metadata flags (before enrichers see them)
-        metadata.pop("_reingest_version", None)
-        deleted_at_ms = metadata.pop("_deleted_at_ms", None)  # Save for error recovery
-        if previous_doc_id:
-            # Store in metadata for error recovery but don't pass to enrichers
-            metadata["_previous_doc_id"] = previous_doc_id
-            metadata["_deleted_at_ms"] = deleted_at_ms
 
         # Step 3: Proceed with ingestion (identifier reserved or REINGEST_VERSION)
         vectors_inserted = False
@@ -976,17 +1070,7 @@ class RAGPipeline:
             _emit(90)  # post-ingest (summary/enrichment) complete
 
             # Complete identifier reservation (if not REINGEST_VERSION)
-            if self.config.dedup_enabled and self.document_index_provider and content_hash:
-                if not previous_doc_id:  # New document, not version update
-                    self.document_index_provider.complete_identifier_reservation(
-                        content_hash=content_hash,
-                        filename=metadata.get("filename", "text"),
-                        namespace=ns,
-                        doc_id=doc_id,
-                        chunk_count=len(chunk_ids),
-                        source_path=metadata.get("source_path"),
-                        context=context,
-                    )
+            self._complete_reservation(metadata, ns, doc_id, chunk_ids, content_hash, previous_doc_id, context)
 
             # Create document index entry for efficient metadata queries (dual-write pattern)
             # This is wrapped in try/except to prevent ingestion failure if index write fails
@@ -1095,42 +1179,15 @@ class RAGPipeline:
             return result
 
         except Exception as e:
-            # Run error processors for recovery (e.g., restore old doc on REINGEST_VERSION failure)
-            partial_state = {
+            # Recovery: restore old doc on REINGEST_VERSION failure, release
+            # quota and the identifier reservation, delete orphaned vectors.
+            await self._cleanup_failed_ingest(e, context, {
                 "metadata": metadata,
                 "doc_id": doc_id,
                 "namespace": ns,
                 "vectors_inserted": vectors_inserted,
                 "chunk_ids": chunk_ids,
-            }
-
-            await self._run_error_processors(e, context, partial_state)
-
-            # Release identifier reservation on failure
-            if self.config.dedup_enabled and self.document_index_provider and content_hash:
-                if not previous_doc_id:  # Only release if not REINGEST_VERSION
-                    try:
-                        self.document_index_provider.release_identifier(
-                            content_hash=content_hash,
-                            filename=metadata.get("filename", "text"),
-                            namespace=ns,
-                            source_path=metadata.get("source_path"),
-                            context=context,
-                        )
-                    except Exception as cleanup_error:
-                        logger.error(f"Failed to release identifier: {cleanup_error}")
-
-            # Attempt vector cleanup if partially inserted
-            if vectors_inserted and chunk_ids:
-                try:
-                    await asyncio.get_event_loop().run_in_executor(
-                        None,
-                        lambda: self.documents_provider.delete(chunk_ids, ns, context=context)
-                    )
-                    logger.info(f"Cleaned up {len(chunk_ids)} orphaned vectors after error")
-                except Exception as cleanup_error:
-                    logger.error(f"Failed to cleanup orphaned vectors: {cleanup_error}")
-
+            }, content_hash, previous_doc_id)
             raise e
 
     async def ingest_file(
@@ -1169,11 +1226,18 @@ class RAGPipeline:
         """
         _emit = _make_progress_emitter(progress_callback)
         path = Path(file_path)
-        filename = path.name
+        # The caller's name for the file (upload routes and the worker pass it in
+        # metadata) is the one dedup, the document record and chunks all use;
+        # the path may be a temp file ("tmpab12.pdf").
+        metadata = dict(metadata) if metadata else {}
+        filename = metadata.get("filename") or path.name
+        metadata["filename"] = filename
+        doc_id = str(uuid.uuid4())
+        ns = namespace or self.config.default_namespace
 
         # Auto-select chunking strategy based on file type
         if chunking_strategy == "auto":
-            chunking_strategy = get_chunking_strategy_for_file(filename)
+            chunking_strategy = get_chunking_strategy_for_file(path.name)
             logger.info(f"Auto-selected chunking strategy: {chunking_strategy} for {filename}")
 
         logger.info(f"Ingesting file: {filename} (strategy: {chunking_strategy}, namespace: {namespace})")
@@ -1190,9 +1254,21 @@ class RAGPipeline:
                 source="api"
             )
 
+        # Attach providers to context (guards, enrichers, and error processors need access)
+        context.custom["document_index"] = self.document_index_provider
+        context.custom["vectordb"] = self.documents_provider
+        context.custom["config"] = self.config
+        context.custom["namespace_provider"] = self._get_namespace_provider()
+        # Raw upload size, so a per-file cap can apply to the file and not only
+        # to the text extracted from it.
+        try:
+            context.custom[SOURCE_FILE_BYTES_KEY] = path.stat().st_size
+        except OSError:
+            pass
+
         # Load file content for enrichment
         from stache_ai.loaders import load_document
-        text = load_document(str(path), filename)
+        text = load_document(str(path), path.name)
 
         # Empty-extraction guard: never enrich-and-store emptiness. A loader that
         # yields no meaningful text (scanned/image-only PDF, corrupt file, or a
@@ -1206,9 +1282,42 @@ class RAGPipeline:
                 "scanned PDFs."
             )
 
+        # Steps 1-2: guards (dedup, quota, ...) and identifier reservation,
+        # before any AI work so a blocked upload costs nothing.
+        skip, previous_doc_id = await self._guard_and_reserve(text, metadata, ns, doc_id, context)
+        if skip is not None:
+            return skip
+        content_hash = metadata.get("content_hash")  # Attached by DeduplicationGuard
+
+        vectors_inserted = False
+        chunk_ids: list[str] = []
+        try:
+            return await self._ingest_file_body(
+                path, text, metadata, ns, doc_id, chunking_strategy, prepend_metadata, context,
+                _emit, content_hash, previous_doc_id,
+                on_inserted=chunk_ids.extend,
+            )
+        except Exception as e:
+            vectors_inserted = bool(chunk_ids)
+            await self._cleanup_failed_ingest(e, context, {
+                "metadata": metadata,
+                "doc_id": doc_id,
+                "namespace": ns,
+                "vectors_inserted": vectors_inserted,
+                "chunk_ids": chunk_ids,
+            }, content_hash, previous_doc_id)
+            raise
+
+    async def _ingest_file_body(
+        self, path, text, metadata, ns, doc_id, chunking_strategy, prepend_metadata, context,
+        _emit, content_hash, previous_doc_id, *, on_inserted,
+    ) -> dict[str, Any]:
+        """ingest_file after the guards: enrich, chunk, embed, store, index."""
+        filename = metadata["filename"]
+
         # Apply enrichment middleware before chunking
         current_text = text
-        current_metadata = metadata or {}
+        current_metadata = dict(metadata)
         for enricher in self.enrichers:
             from stache_ai.middleware.chain import MiddlewareRejection
             result = await enricher.process(current_text, current_metadata, context)
@@ -1280,16 +1389,15 @@ class RAGPipeline:
         # Prepend metadata to chunks for embedding
         chunks_for_embedding = [metadata_prefix + chunk for chunk in chunks] if metadata_prefix else chunks
 
-        # Prepare base metadata
+        # Prepare base metadata (internal "_" flags stay out of chunk metadata)
         from datetime import datetime, timezone
-        metadata = metadata or {}
-        doc_id = str(uuid.uuid4())
+        chunk_base = {k: v for k, v in metadata.items() if not k.startswith("_")}
         created_at = datetime.now(timezone.utc).isoformat()
 
         base_metadatas = []
         for i, chunk_meta in enumerate(chunk_metadatas):
             meta = {
-                **metadata,
+                **chunk_base,
                 **chunk_meta,  # Include heading info from hierarchical chunking
                 "doc_id": doc_id,
                 "chunk_index": i,
@@ -1336,7 +1444,7 @@ class RAGPipeline:
                     meta = {**base_metadatas[r.parent_index]}
                 else:
                     meta = {
-                        **metadata,
+                        **chunk_base,
                         "doc_id": doc_id,
                         "created_at": created_at,
                         "filename": filename,
@@ -1360,9 +1468,6 @@ class RAGPipeline:
             split_count = 0
         _emit(80)  # embedding complete
 
-        # Use provided namespace or default from config
-        ns = namespace or self.config.default_namespace
-
         # Insert into vector DB
         ids = self.documents_provider.insert(
             vectors=embeddings,
@@ -1371,6 +1476,7 @@ class RAGPipeline:
             namespace=ns,
             context=context
         )
+        on_inserted(ids)
         _emit(85)  # vectors stored
 
         # Create storage result and chunk tuples for middleware
@@ -1422,6 +1528,9 @@ class RAGPipeline:
         summary_id = artifacts.get("summary_id")
         _emit(90)  # post-ingest (summary/enrichment) complete
 
+        # Complete identifier reservation (if not REINGEST_VERSION)
+        self._complete_reservation(metadata, ns, doc_id, ids, content_hash, previous_doc_id, context)
+
         # Create document index entry for efficient metadata queries (dual-write pattern)
         # This is wrapped in try/except to prevent ingestion failure if index write fails
         if self.document_index_provider:
@@ -1429,6 +1538,10 @@ class RAGPipeline:
                 # Extract file metadata
                 file_extension = path.suffix.lower().lstrip('.')
                 file_size = path.stat().st_size if path.exists() else 0
+                # Strip internal metadata flags before storing (as ingest_text does)
+                clean_metadata = {k: v for k, v in metadata.items() if not k.startswith("_")}
+                if content_hash:
+                    clean_metadata["content_hash"] = content_hash
 
                 blob_key, blob_content_type = _original_blob_ref(context)
                 text_blob_key = _persist_extracted_text(context, text)
@@ -1451,11 +1564,11 @@ class RAGPipeline:
                     summary=summary_text,
                     summary_embedding_id=summary_id,
                     headings=headings,
-                    metadata=metadata,
+                    metadata=clean_metadata,
                     file_type=file_extension,
                     file_size=file_size,
-                    source_path=metadata.get("source_path") if metadata else None,
-                    content_hash=metadata.get("content_hash") if metadata else None,
+                    source_path=metadata.get("source_path"),
+                    content_hash=content_hash,
                     context=context,
                     **retention_kwargs,
                 )
@@ -1480,8 +1593,14 @@ class RAGPipeline:
             "ids": ids,
             "namespace": ns,
             "doc_id": doc_id,
-            "chunking_strategy": chunking_strategy
+            "chunking_strategy": chunking_strategy,
+            "action": (IngestionAction.REINGEST_VERSION if previous_doc_id else IngestionAction.INGEST_NEW).value,
+            "reason": "updated version" if previous_doc_id else "new document",
         }
+        if previous_doc_id:
+            result["previous_doc_id"] = previous_doc_id
+        if content_hash:
+            result["content_hash"] = content_hash
 
         # Add split info if any occurred
         if split_count > 0:
