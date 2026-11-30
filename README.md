@@ -127,8 +127,8 @@ app:
 
 | Tag | OCR | Size | Use Case |
 |-----|-----|------|----------|
-| `latest`, `0.1.0` | Yes | ~715MB | Full featured, scanned PDF support |
-| `slim`, `0.1.0-slim` | No | ~485MB | Smaller image, text-based docs only |
+| `latest`, `0.3.6` | Yes | ~780MB | Full featured, scanned PDF support |
+| `slim`, `0.3.6-slim` | No | ~545MB | Smaller image, text-based docs only |
 
 ### Docker Build Options
 

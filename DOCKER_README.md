@@ -75,8 +75,8 @@ curl http://localhost:8000/api/health
 
 | Tag | OCR Support | Size | Description |
 |-----|-------------|------|-------------|
-| `latest`, `0.1.2` | Yes | ~715MB | Full featured with OCR for scanned PDFs |
-| `slim`, `0.1.2-slim` | No | ~485MB | Smaller image, text-based documents only |
+| `latest`, `0.3.6` | Yes | ~780MB | Full featured with OCR for scanned PDFs |
+| `slim`, `0.3.6-slim` | No | ~545MB | Smaller image, text-based documents only |
 
 ## Features
 
