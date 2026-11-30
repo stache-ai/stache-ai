@@ -23,7 +23,7 @@ ARG WITH_OCR=true
 # Enable document format support (EPUB, DOCX, PPTX)
 ARG WITH_DOCUMENTS=true
 # Package version to install
-ARG STACHE_VERSION=0.1.2
+ARG STACHE_VERSION=0.3.6
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
