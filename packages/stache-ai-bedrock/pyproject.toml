@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stache-ai-bedrock"
-version = "0.2.0"
+version = "0.3.0"
 readme = "README.md"
 description = "Bedrock provider for Stache AI"
 requires-python = ">=3.10"
@@ -22,7 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "stache-ai>=0.1.0,<1.0.0",
+    "stache-ai>=0.3.6,<1.0.0",
     "boto3>=1.34.0"
 ]
 

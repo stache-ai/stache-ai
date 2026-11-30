@@ -5,6 +5,30 @@ All notable changes to stache-ai will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-11-30
+
+Covers the repo releases 0.3.3 to 0.3.6; 0.3.1 and 0.3.2 were not published to PyPI, so this is the first release since 0.3.0 on PyPI.
+
+### Changed
+
+- **File uploads run the ingest guards.** `RAGPipeline.ingest_file` (the web app, `/api/upload` and the async upload worker) now shares `ingest_text`'s lifecycle: guards and identifier reservation after text extraction and before any enrichment, completion on success, and on failure error processors, identifier release and orphaned-vector cleanup. Plugin guards such as quotas now see file uploads.
+- **Dedup applies to file uploads.** Identical text with the same filename in a namespace is skipped (the worker marks the job `skipped`).
+- **A filename alone no longer replaces a document.** Different content under an existing filename adds a new document; `REINGEST_VERSION` now needs a `source_path`.
+- `ingest_file` records the caller's filename (not a temp file name), keeps internal `_` keys out of stored metadata, stores the content hash, returns `action`/`reason`/`previous_doc_id`/`content_hash` like `ingest_text`, and puts the uploaded file's size on `context.custom["ingest.source_file_bytes"]`.
+
+### Added
+
+- `GET /api/client-config`: public discovery endpoint telling native clients the API URL, auth provider (none / API key / Cognito Hosted UI + PKCE) and features, configured via `CLIENT_*` settings.
+- `bedrock_model_providers` setting (`BEDROCK_MODEL_PROVIDERS`) for the Bedrock model picker in stache-ai-bedrock 0.3.0. `/api/models` runs model listing off the event loop.
+- The bundled frontend uses authorization-code + PKCE sign-in.
+
+### Fixed
+
+- A file deleted and uploaded again is ingested instead of being reported as a duplicate.
+- A guard that raises runs the error processors, so a replacement blocked by a later guard restores the old version from trash.
+- The dedup guard tolerates records without a `content_hash` (files ingested before this release).
+- Web upload fixes from 0.3.4/0.3.5: nested folder uploads, uploads page paging and status totals, retrying only failed files, namespaces created explicitly, and `/api/client-config` hardening.
+
 ## [0.3.2] - 2026-09-16
 
 ### Added
