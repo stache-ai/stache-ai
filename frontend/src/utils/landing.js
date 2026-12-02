@@ -6,23 +6,50 @@
  * marketing / sign-up site) instead of straight to the sign-in screen. Unset
  * (the self-hosted default) keeps the old behaviour: go straight to sign-in.
  *
- * Two things still go straight to sign-in, so the landing page can link back
- * here without a loop:
- *   - a `signin` query parameter (the landing page's "Open Stache" link), and
+ * These still go straight to sign-in, so the landing page can link back here
+ * without a loop and nobody signed in is thrown out:
+ *   - a `signin` query parameter (the landing page's "Log in" link),
  *   - a sign-in already under way in this tab (the guard's attempt counter),
- *     e.g. coming back from the Hosted UI with an error.
+ *     e.g. coming back from the Hosted UI with an error,
+ *   - an OAuth response in the hash (another SPA on this origin, e.g. /graph/,
+ *     signed in with the implicit flow and returned to the root),
+ *   - a refresh token still on hand (a refresh that failed transiently --
+ *     the session isn't over, so don't eject the user to a marketing page),
+ *   - a LANDING_URL on this app's own origin (it would reload forever).
  */
 import { accountUrl as httpsUrl } from './workspace.js'
 
 export const SIGNIN_PARAM = 'signin'
 
+const OAUTH_HASH_RE = /(^#|&)(id_token|access_token|error)=/
+
+/** True for an OAuth implicit-flow response hash (never worth keeping). */
+export function isOAuthHash(hash) {
+  return OAUTH_HASH_RE.test(hash || '')
+}
+
+export function wantsSignin(query = {}) {
+  return Object.prototype.hasOwnProperty.call(query, SIGNIN_PARAM)
+}
+
 /** The landing URL to send a signed-out visitor to, or null to sign in. */
-export function landingRedirect({ getConfig, query = {}, attempts = 0 }) {
+export function landingRedirect({ getConfig, query = {}, hash = '', attempts = 0, canRefresh = false, origin = '' }) {
   const target = httpsUrl(getConfig('LANDING_URL'))
   if (!target) return null
-  if (Object.prototype.hasOwnProperty.call(query, SIGNIN_PARAM)) return null
-  if (attempts > 0) return null
+  if (wantsSignin(query) || attempts > 0 || canRefresh) return null
+  if (isOAuthHash(hash)) return null
+  if (origin && new URL(target).origin === origin) return null
   return target
+}
+
+/**
+ * Where to return after sign-in. A bare `/` (the landing page's link) doesn't
+ * overwrite a deeper destination saved when the visitor was sent away, so a
+ * signed-out deep link survives the trip through the landing page.
+ */
+export function postLoginPath(fullPath, existing) {
+  if (fullPath === '/' && existing && existing.startsWith('/') && !existing.startsWith('//')) return existing
+  return fullPath
 }
 
 /** `query` without the sign-in marker (kept out of the post-login URL). */

@@ -13,7 +13,7 @@ import Account from './pages/Account.vue'
 import { loadConfig, getConfig } from './config.js'
 import auth, { authProvider } from './api/auth.js'
 import { workspaceAction } from './utils/workspace.js'
-import { landingRedirect, withoutSignin } from './utils/landing.js'
+import { landingRedirect, withoutSignin, wantsSignin, postLoginPath, isOAuthHash } from './utils/landing.js'
 
 const routes = [
   { path: '/', component: Home },
@@ -101,11 +101,26 @@ router.beforeEach(async (to, from, next) => {
   // reload but not closing the tab.
   const attempts = parseInt(sessionStorage.getItem('stache_auth_attempts') || '0', 10)
 
+  // Where to come back to after sign-in (minus the ?signin marker). Saved
+  // before any trip to the landing page so a deep link survives it.
+  try {
+    const hash = isOAuthHash(to.hash) ? '' : to.hash
+    const path = router.resolve({ path: to.path, query: withoutSignin(to.query), hash }).fullPath
+    sessionStorage.setItem('stache_post_login', postLoginPath(path, sessionStorage.getItem('stache_post_login')))
+  } catch { /* ignore */ }
+
   // Hosted deployments with LANDING_URL: a signed-out visitor sees the landing
   // page, not a bare sign-in screen (utils/landing.js). replace, not assign, so
   // Back from the landing page doesn't bounce straight back to it.
   if (authProvider === 'cognito') {
-    const landing = landingRedirect({ getConfig, query: to.query, attempts })
+    const landing = landingRedirect({
+      getConfig,
+      query: to.query,
+      hash: window.location.hash,
+      attempts,
+      canRefresh: !!auth.canRefresh?.(),
+      origin: window.location.origin,
+    })
     if (landing) {
       window.location.replace(landing)
       return
@@ -117,14 +132,12 @@ router.beforeEach(async (to, from, next) => {
     return next()
   }
   sessionStorage.setItem('stache_auth_attempts', String(attempts + 1))
-  try {
-    const dest = router.resolve({ path: to.path, query: withoutSignin(to.query), hash: to.hash })
-    sessionStorage.setItem('stache_post_login', dest.fullPath)
-  } catch { /* ignore */ }
   // login() returns true when it initiated a redirect; if it bailed (not
   // configured, no crypto.subtle, prompt cancelled), render the app rather than
   // hang the never-settling navigation (a blank page under the deferred mount).
-  if (!(await auth.login())) return next()
+  // Arriving from the landing page's link: replace the /?signin=1 entry so Back from
+  // the Hosted UI returns to the landing page rather than re-triggering sign-in.
+  if (!(await auth.login({ replace: wantsSignin(to.query) }))) return next()
 })
 
 // Initialize app after runtime config is loaded (API_URL etc. come from

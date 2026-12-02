@@ -171,7 +171,9 @@ function createCognitoProvider() {
     return JSON.parse(text)
   }
 
-  const login = async () => {
+  // replace: true swaps the current history entry for the Hosted UI, so Back
+  // from sign-in skips the page that started it (e.g. a /?signin=1 hop).
+  const login = async ({ replace = false } = {}) => {
     if (!isConfigured()) {
       console.error('Cognito not configured. Set VITE_COGNITO_* environment variables.')
       return
@@ -194,7 +196,8 @@ function createCognitoProvider() {
     url.searchParams.set('code_challenge', await sha256(verifier))
     url.searchParams.set('code_challenge_method', 'S256')
     url.searchParams.set('state', state)
-    window.location.href = url.toString()
+    if (replace) window.location.replace(url.toString())
+    else window.location.href = url.toString()
     return true // signals the caller that a redirect was initiated
   }
 
