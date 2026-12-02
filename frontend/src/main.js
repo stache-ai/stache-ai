@@ -10,8 +10,9 @@ import PendingQueue from './pages/PendingQueue.vue'
 import Jobs from './pages/Jobs.vue'
 import Trash from './pages/Trash.vue'
 import Account from './pages/Account.vue'
-import { loadConfig } from './config.js'
+import { loadConfig, getConfig } from './config.js'
 import auth, { authProvider } from './api/auth.js'
+import { workspaceAction } from './utils/workspace.js'
 
 const routes = [
   { path: '/', component: Home },
@@ -35,6 +36,23 @@ const router = createRouter({
 // persistent exchange failure / ?error would otherwise be a redirect storm).
 const MAX_AUTH_ATTEMPTS = 2
 
+// Signed in but no workspace yet (hosted deployments only; see
+// utils/workspace.js): go to the account site instead of an app whose every
+// data call would be refused. Returns true when it navigated away -- the
+// caller then leaves the navigation pending while the page unloads.
+async function leaveForAccountSite() {
+  if (authProvider !== 'cognito') return false
+  const action = await workspaceAction({ auth, getConfig })
+  if (action?.type === 'redirect') {
+    // replace, not assign: Back from the account site shouldn't land on a
+    // page that immediately redirects again.
+    window.location.replace(action.url)
+    return true
+  }
+  if (action?.type === 'relogin') return !!(await auth.login())
+  return false
+}
+
 // Auth guard - only enforced when auth provider is configured (not 'none')
 router.beforeEach(async (to, from, next) => {
   // OAuth callback: complete the code exchange (or capture an ?error), then
@@ -48,6 +66,7 @@ router.beforeEach(async (to, from, next) => {
     const { code, state, error, error_description, ...rest } = to.query
     if (ok) {
       sessionStorage.removeItem('stache_auth_attempts')
+      if (await leaveForAccountSite()) return
       const dest = sessionStorage.getItem('stache_post_login')
       sessionStorage.removeItem('stache_post_login')
       return next(dest && dest !== to.fullPath ? dest : { path: to.path, query: rest, replace: true })
@@ -60,6 +79,7 @@ router.beforeEach(async (to, from, next) => {
 
   if (auth.isAuthenticated()) {
     sessionStorage.removeItem('stache_auth_attempts')
+    if (await leaveForAccountSite()) return
     return next()
   }
 
@@ -69,6 +89,7 @@ router.beforeEach(async (to, from, next) => {
     await auth.refresh()
     if (auth.isAuthenticated()) {
       sessionStorage.removeItem('stache_auth_attempts')
+      if (await leaveForAccountSite()) return
       return next()
     }
   }
