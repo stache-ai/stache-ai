@@ -314,3 +314,21 @@ def test_callers_do_not_wait_for_a_slow_discovery():
         release.set()
         first.join(5)
         assert "us.anthropic.claude-sonnet-4-6" in {m.id for m in provider.get_available_models()}
+
+
+def test_ergo_is_hidden_even_when_callable():
+    """Amazon Ergo is callable but unusable for Stache: always reasons (20s+
+    answers), rejects `temperature`. See _EXCLUDED_PREFIXES."""
+    client = FakeBedrock(
+        models=[
+            fm("amazon.ergo-1.0", "Ergo 1.0", provider="Amazon"),
+            fm("amazon.ergo-2.0", "Ergo 2.0", provider="Amazon"),
+            fm("amazon.nova-pro-v1:0", "Nova Pro", provider="Amazon"),
+        ],
+        profiles=[profile("us.amazon.ergo-1.0", "amazon.ergo-1.0"),
+                  profile("global.amazon.ergo-1.0", "amazon.ergo-1.0"),
+                  profile("us.amazon.ergo-2.0", "amazon.ergo-2.0"),
+                  profile("us.amazon.nova-pro-v1:0", "amazon.nova-pro-v1:0")],
+        availability={m: AVAILABLE for m in ("amazon.ergo-1.0", "amazon.ergo-2.0", "amazon.nova-pro-v1:0")},
+    )
+    assert [m.id for m in discover_models(client, "us-east-1")] == ["us.amazon.nova-pro-v1:0"]
