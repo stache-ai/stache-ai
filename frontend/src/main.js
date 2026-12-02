@@ -10,8 +10,10 @@ import PendingQueue from './pages/PendingQueue.vue'
 import Jobs from './pages/Jobs.vue'
 import Trash from './pages/Trash.vue'
 import Account from './pages/Account.vue'
-import { loadConfig } from './config.js'
+import { loadConfig, getConfig } from './config.js'
 import auth, { authProvider } from './api/auth.js'
+import { workspaceAction } from './utils/workspace.js'
+import { landingRedirect, withoutSignin, wantsSignin, postLoginPath, isOAuthHash } from './utils/landing.js'
 
 const routes = [
   { path: '/', component: Home },
@@ -35,6 +37,23 @@ const router = createRouter({
 // persistent exchange failure / ?error would otherwise be a redirect storm).
 const MAX_AUTH_ATTEMPTS = 2
 
+// Signed in but no workspace yet (hosted deployments only; see
+// utils/workspace.js): go to the account site instead of an app whose every
+// data call would be refused. Returns true when it navigated away -- the
+// caller then leaves the navigation pending while the page unloads.
+async function leaveForAccountSite() {
+  if (authProvider !== 'cognito') return false
+  const action = await workspaceAction({ auth, getConfig })
+  if (action?.type === 'redirect') {
+    // replace, not assign: Back from the account site shouldn't land on a
+    // page that immediately redirects again.
+    window.location.replace(action.url)
+    return true
+  }
+  if (action?.type === 'relogin') return !!(await auth.login())
+  return false
+}
+
 // Auth guard - only enforced when auth provider is configured (not 'none')
 router.beforeEach(async (to, from, next) => {
   // OAuth callback: complete the code exchange (or capture an ?error), then
@@ -48,6 +67,7 @@ router.beforeEach(async (to, from, next) => {
     const { code, state, error, error_description, ...rest } = to.query
     if (ok) {
       sessionStorage.removeItem('stache_auth_attempts')
+      if (await leaveForAccountSite()) return
       const dest = sessionStorage.getItem('stache_post_login')
       sessionStorage.removeItem('stache_post_login')
       return next(dest && dest !== to.fullPath ? dest : { path: to.path, query: rest, replace: true })
@@ -60,6 +80,7 @@ router.beforeEach(async (to, from, next) => {
 
   if (auth.isAuthenticated()) {
     sessionStorage.removeItem('stache_auth_attempts')
+    if (await leaveForAccountSite()) return
     return next()
   }
 
@@ -69,6 +90,7 @@ router.beforeEach(async (to, from, next) => {
     await auth.refresh()
     if (auth.isAuthenticated()) {
       sessionStorage.removeItem('stache_auth_attempts')
+      if (await leaveForAccountSite()) return
       return next()
     }
   }
@@ -78,16 +100,44 @@ router.beforeEach(async (to, from, next) => {
   // successful sign-in; the counter is in sessionStorage, so it survives a
   // reload but not closing the tab.
   const attempts = parseInt(sessionStorage.getItem('stache_auth_attempts') || '0', 10)
+
+  // Where to come back to after sign-in (minus the ?signin marker). Saved
+  // before any trip to the landing page so a deep link survives it.
+  try {
+    const hash = isOAuthHash(to.hash) ? '' : to.hash
+    const path = router.resolve({ path: to.path, query: withoutSignin(to.query), hash }).fullPath
+    sessionStorage.setItem('stache_post_login', postLoginPath(path, sessionStorage.getItem('stache_post_login')))
+  } catch { /* ignore */ }
+
+  // Hosted deployments with LANDING_URL: a signed-out visitor sees the landing
+  // page, not a bare sign-in screen (utils/landing.js). replace, not assign, so
+  // Back from the landing page doesn't bounce straight back to it.
+  if (authProvider === 'cognito') {
+    const landing = landingRedirect({
+      getConfig,
+      query: to.query,
+      hash: window.location.hash,
+      attempts,
+      canRefresh: !!auth.canRefresh?.(),
+      origin: window.location.origin,
+    })
+    if (landing) {
+      window.location.replace(landing)
+      return
+    }
+  }
+
   if (attempts >= MAX_AUTH_ATTEMPTS) {
     console.error('Sign-in failed repeatedly; not retrying. Use the Login button to try again.')
     return next()
   }
   sessionStorage.setItem('stache_auth_attempts', String(attempts + 1))
-  try { sessionStorage.setItem('stache_post_login', to.fullPath) } catch { /* ignore */ }
   // login() returns true when it initiated a redirect; if it bailed (not
   // configured, no crypto.subtle, prompt cancelled), render the app rather than
   // hang the never-settling navigation (a blank page under the deferred mount).
-  if (!(await auth.login())) return next()
+  // Arriving from the landing page's link: replace the /?signin=1 entry so Back from
+  // the Hosted UI returns to the landing page rather than re-triggering sign-in.
+  if (!(await auth.login({ replace: wantsSignin(to.query) }))) return next()
 })
 
 // Initialize app after runtime config is loaded (API_URL etc. come from
