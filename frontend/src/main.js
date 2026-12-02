@@ -13,6 +13,7 @@ import Account from './pages/Account.vue'
 import { loadConfig, getConfig } from './config.js'
 import auth, { authProvider } from './api/auth.js'
 import { workspaceAction } from './utils/workspace.js'
+import { landingRedirect, withoutSignin } from './utils/landing.js'
 
 const routes = [
   { path: '/', component: Home },
@@ -99,12 +100,27 @@ router.beforeEach(async (to, from, next) => {
   // successful sign-in; the counter is in sessionStorage, so it survives a
   // reload but not closing the tab.
   const attempts = parseInt(sessionStorage.getItem('stache_auth_attempts') || '0', 10)
+
+  // Hosted deployments with LANDING_URL: a signed-out visitor sees the landing
+  // page, not a bare sign-in screen (utils/landing.js). replace, not assign, so
+  // Back from the landing page doesn't bounce straight back to it.
+  if (authProvider === 'cognito') {
+    const landing = landingRedirect({ getConfig, query: to.query, attempts })
+    if (landing) {
+      window.location.replace(landing)
+      return
+    }
+  }
+
   if (attempts >= MAX_AUTH_ATTEMPTS) {
     console.error('Sign-in failed repeatedly; not retrying. Use the Login button to try again.')
     return next()
   }
   sessionStorage.setItem('stache_auth_attempts', String(attempts + 1))
-  try { sessionStorage.setItem('stache_post_login', to.fullPath) } catch { /* ignore */ }
+  try {
+    const dest = router.resolve({ path: to.path, query: withoutSignin(to.query), hash: to.hash })
+    sessionStorage.setItem('stache_post_login', dest.fullPath)
+  } catch { /* ignore */ }
   // login() returns true when it initiated a redirect; if it bailed (not
   // configured, no crypto.subtle, prompt cancelled), render the app rather than
   // hang the never-settling navigation (a blank page under the deferred mount).
