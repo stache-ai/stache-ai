@@ -15,7 +15,8 @@ built from the account itself:
    A check that fails for a transient reason (throttling, 5xx, timeout) marks
    the result incomplete so the caller caches it briefly, not for the full TTL.
 
-LEGACY/EOL models and non-chat models (embeddings, image, speech) are left
+LEGACY/EOL models, non-chat models (embeddings, image, speech) and models
+known not to work for question answering (``_EXCLUDED_PREFIXES``) are left
 out. The result is cached; callers fall back to the curated list on error.
 
 IAM (read-only): bedrock:ListFoundationModels, bedrock:ListInferenceProfiles,
@@ -36,6 +37,22 @@ logger = logging.getLogger(__name__)
 
 #: Models whose output is text but that are not chat models.
 _NOT_CHAT = ("embed", "rerank", "guard", "safeguard", "titan-tg1")
+
+#: Chat models the account can call but that don't work for Stache's
+#: question answering. Matched against the base model id (profile prefix
+#: stripped) by prefix, so every version of a family is covered.
+#:
+#: amazon.ergo-: Amazon Ergo is a coding model that always reasons before it
+#:   answers. Tested 2026-12-02 in us-east-1 on a one-line RAG answer:
+#:   - 11-37s per answer vs ~0.5s for Nova Pro / Claude Haiku. Bedrock's
+#:     `reasoning_effort` only goes down to "low" ("none" is a 400) and made
+#:     no measurable difference.
+#:   - It rejects the `temperature` field Stache always sends ("This model
+#:     doesn't support the temperature field"), so picking it failed outright.
+#:   - AWS recommends maxTokens >= 8192 because reasoning spends the budget
+#:     first; Stache's 1024 default would give empty or cut-off answers.
+#:   Revisit if AWS adds a no-reasoning mode.
+_EXCLUDED_PREFIXES = ("amazon.ergo-",)
 
 # Tiers match whole words of the model id ("gpt-oss-120b" is premium, not
 # "fast" because it ends in "20b"; "minimax" is not "mini").
@@ -179,6 +196,8 @@ def discover(client, region: str, *, providers: set[str] | None = None,
             continue
         if any(k in model_id.lower() for k in _NOT_CHAT):
             continue
+        if base_model_id(model_id).lower().startswith(_EXCLUDED_PREFIXES):
+            continue  # callable, but unusable for Stache (see _EXCLUDED_PREFIXES)
         if "SPEECH" in (fm.get("inputModalities") or []) or "SPEECH" in (fm.get("outputModalities") or []):
             continue  # speech-to-speech / audio models, not chat
         if providers is not None and provider_key(fm.get("providerName")) not in providers:
