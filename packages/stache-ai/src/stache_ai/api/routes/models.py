@@ -3,7 +3,9 @@
 import asyncio
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+
+from stache_ai.api import auth
 
 from stache_ai.rag.pipeline import get_pipeline
 
@@ -13,13 +15,16 @@ router = APIRouter()
 
 
 @router.get("/models")
-async def list_models() -> dict:
+async def list_models(request: Request) -> dict:
     """
     List available LLM models for query synthesis.
 
     Returns models from the configured LLM provider.
     Models are grouped by capability tier (fast, balanced, premium).
     """
+    # Before the provider call (Bedrock model discovery): a caller the
+    # authorizer refuses (e.g. no workspace on a hosted deployment) gets 403.
+    auth.authorize(request, "read")
     pipeline = get_pipeline()
     llm_provider = pipeline.llm_provider
 
