@@ -2,7 +2,9 @@
 
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+
+from stache_ai.api import auth
 
 from stache_ai.config import settings
 from stache_ai.rag.pipeline import get_pipeline
@@ -19,8 +21,12 @@ async def ping():
 
 
 @router.get("/health")
-async def health_check():
-    """Full health check - validates all provider connections"""
+async def health_check(request: Request):
+    """Full health check - validates all provider connections.
+
+    Authorized like any read (provider details, and it initializes the
+    pipeline); /ping stays open for plain connectivity checks."""
+    auth.authorize(request, "read")
     try:
         # Try to initialize pipeline and providers
         pipeline = get_pipeline()

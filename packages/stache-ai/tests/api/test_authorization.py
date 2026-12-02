@@ -99,6 +99,9 @@ READ_CALLS = [
     ("read_pending", "GET", "/api/pending/item-1", {}),
     ("read_pending", "GET", "/api/pending/item-1/thumbnail", {}),
     ("read_pending", "GET", "/api/pending/item-1/pdf", {}),
+    # provider-touching reads: refused before Bedrock model discovery
+    ("read", "GET", "/api/models", {}),
+    ("read", "GET", "/api/health", {}),
 ]
 
 
